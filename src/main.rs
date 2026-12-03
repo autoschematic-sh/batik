@@ -1,23 +1,26 @@
 mod backend;
+mod builder;
 mod diff;
 mod editor;
-mod nvim;
+mod map;
 mod picker;
 mod project;
 mod remote;
 #[path = "../ui/resources.rs"]
 mod resources;
+mod runtime;
 mod terminal;
+mod worker;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use qtbridge::QApp;
 
 fn main() -> Result<()> {
+    runtime::configure()?;
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    if first.as_deref() == Some("--connector-request".as_ref()) {
-        let request = args.next().context("Missing connector request")?;
-        return remote::worker(request.to_str().context("Invalid request")?);
+    if first.as_deref() == Some("--connector-worker".as_ref()) {
+        return worker::serve();
     }
     if first.as_deref() == Some("--help".as_ref()) {
         println!("Usage: batik [PROJECT_FOLDER]");

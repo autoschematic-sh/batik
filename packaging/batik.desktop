@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Batik
+Comment=Autoschematic desktop workbench
+Exec=batik %f
+Icon=batik
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=Batik

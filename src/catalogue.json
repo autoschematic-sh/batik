@@ -1,0 +1,112 @@
+{
+  "aws/acm": {
+    "package": "autoschematic-connector-aws-acm",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/apigatewayv2": {
+    "package": "autoschematic-connector-aws-apigatewayv2",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/cloudfront": {
+    "package": "autoschematic-connector-aws-cloudfront",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/cloudwatch": {
+    "package": "autoschematic-connector-aws-cloudwatch",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/ecr": {
+    "package": "autoschematic-connector-aws-ecr",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/ecs": {
+    "package": "autoschematic-connector-aws-ecs",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/elb": {
+    "package": "autoschematic-connector-aws-elb",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/iam": {
+    "package": "autoschematic-connector-aws-iam",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/rds": {
+    "package": "autoschematic-connector-aws-rds",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/route53": {
+    "package": "autoschematic-connector-aws-route53",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/s3": {
+    "package": "autoschematic-connector-aws-s3",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/secretsmanager": {
+    "package": "autoschematic-connector-aws-secretsmanager",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "aws/vpc": {
+    "package": "autoschematic-connector-aws-vpc",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "bundle-jinja": {
+    "package": "autoschematic-bundle-jinja",
+    "version": "0.14.0",
+    "protocol": "binary-grpc"
+  },
+  "github": {
+    "package": "autoschematic-connector-github",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "grafana": {
+    "package": "autoschematic-connector-grafana",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "k8s": {
+    "package": "autoschematic-connector-k8s",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "kafka": {
+    "package": "autoschematic-connector-kafka",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "nats": {
+    "package": "autoschematic-connector-nats",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "patio-lights": {
+    "package": "autoschematic-connector-patio-lights",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "remotefs": {
+    "package": "autoschematic-connector-remotefs",
+    "version": "0.14.0",
+    "protocol": "binary-tarpc"
+  },
+  "snowflake": {
+    "package": "autoschematic-connector-snowflake",
+    "version": "0.14.6",
+    "protocol": "binary-tarpc"
+  }
+}

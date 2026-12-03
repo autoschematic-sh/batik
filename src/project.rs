@@ -59,6 +59,8 @@ pub struct Project {
     name: String,
     branch: String,
     prefixes: BTreeMap<String, Vec<String>>,
+    #[serde(rename = "configError")]
+    pub config_error: Option<String>,
 }
 
 pub fn open(root: &Path) -> Result<Project> {
@@ -68,7 +70,10 @@ pub fn open(root: &Path) -> Result<Project> {
         repo.workdir().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&root),
         "Choose the root folder of a Git working tree"
     );
-    let cfg = config(&root)?;
+    let (cfg, config_error) = match config(&root) {
+        Ok(cfg) => (cfg, None),
+        Err(error) => (AutoschematicConfig::default(), Some(format!("{error:#}"))),
+    };
     let head = repo.head();
     let branch = match head {
         Ok(ref head) if head.is_branch() => head.shorthand().unwrap_or_default().to_string(),
@@ -94,6 +99,7 @@ pub fn open(root: &Path) -> Result<Project> {
             .into_owned(),
         root,
         branch,
+        config_error,
         prefixes: cfg
             .prefixes
             .into_iter()
@@ -113,7 +119,7 @@ pub fn config(root: &Path) -> Result<AutoschematicConfig> {
     parse_config(&body)
 }
 
-fn parse_config(body: &str) -> Result<AutoschematicConfig> {
+pub(crate) fn parse_config(body: &str) -> Result<AutoschematicConfig> {
     let cfg: AutoschematicConfig = RON.from_str(body).context("Parsing autoschematic.ron")?;
     // Core's load_autoschematic_config discovers its input from process cwd.
     // Keep Batik's selected working tree explicit, including linked Git worktrees.
@@ -185,7 +191,7 @@ fn resolve(root: &Path, rel: &Path) -> Result<PathBuf> {
     resolve_components(root, rel)
 }
 
-fn resolve_components(root: &Path, rel: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_components(root: &Path, rel: &Path) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for part in rel.components() {
         path.push(part);
@@ -260,7 +266,11 @@ pub fn children(root: &Path, rel: &Path) -> Result<Vec<Entry>> {
 
 pub fn read(root: &Path, rel: &Path) -> Result<String> {
     let path = resolve(root, rel)?;
-    ensure!(fs::metadata(&path)?.is_file(), "Select a regular file");
+    read_text(&path)
+}
+
+pub(crate) fn read_text(path: &Path) -> Result<String> {
+    ensure!(fs::metadata(path)?.is_file(), "Select a regular file");
     let mut bytes = Vec::new();
     File::open(path)?
         .take(TEXT_LIMIT as u64 + 1)
@@ -308,6 +318,33 @@ pub fn import(
     content: &str,
     outputs: OutputMap,
 ) -> Result<()> {
+    write_import(
+        root,
+        prefix,
+        connector,
+        physical,
+        target,
+        content.as_bytes(),
+        outputs,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_import(
+    root: &Path,
+    prefix: &str,
+    connector: &str,
+    physical: &Path,
+    target: &Path,
+    content: &[u8],
+    outputs: OutputMap,
+    overwrite: bool,
+) -> Result<()> {
+    ensure!(
+        target != Path::new(CONFIG),
+        "Cannot import over project configuration"
+    );
     let cfg = config(root)?;
     let scope = cfg
         .prefixes
@@ -324,56 +361,68 @@ pub fn import(
         target.strip_prefix(prefix)?
     };
     check_relative(address)?;
-    if let Some(group) = &scope.resource_group {
-        for (other, p) in &cfg.prefixes {
-            if other == prefix || p.resource_group.as_ref() != Some(group) {
-                continue;
-            }
-            let existing = root.join(under_prefix(other, physical)?);
-            let mapped = root.join(output_path(other, physical));
-            ensure!(
-                !existing.try_exists()? && !mapped.try_exists()?,
-                "This resource already belongs to prefix {other} in resource group {group}"
-            );
+    ensure!(
+        !in_other_group_prefix(root, &cfg, prefix, physical)?,
+        "Resource already belongs to another prefix in this resource group"
+    );
+    let definition = resolve(root, target)?;
+    let mut files = vec![];
+    if !outputs.is_empty() {
+        let values = OutputMapFile::OutputMap(outputs);
+        files.push((
+            resolve_components(root, &output_path(prefix, address))?,
+            serde_json::to_vec_pretty(&values)?,
+        ));
+        if address != physical {
+            let pointer = OutputMapFile::PointerToVirtual(address.to_owned());
+            files.push((
+                resolve_components(root, &output_path(prefix, physical))?,
+                serde_json::to_vec_pretty(&pointer)?,
+            ));
         }
     }
-    let definition = resolve(root, target)?;
-    if outputs.is_empty() {
-        return write_new(root, target, content);
-    }
-    let mut files = vec![];
-    let values = OutputMapFile::OutputMap(outputs);
-    files.push((
-        resolve_components(root, &output_path(prefix, address))?,
-        serde_json::to_vec_pretty(&values)?,
-    ));
-    if address != physical {
-        let pointer = OutputMapFile::PointerToVirtual(address.to_owned());
-        files.push((
-            resolve_components(root, &output_path(prefix, physical))?,
-            serde_json::to_vec_pretty(&pointer)?,
-        ));
-    }
-    files.push((definition, content.as_bytes().to_vec()));
-    // Stage every file before publishing any. Never replace an existing map or definition.
+    files.push((definition, content.to_vec()));
+    // Validate and stage the entire resource before publishing its definition.
     let mut staged = Vec::new();
     for (path, data) in files {
-        ensure!(!path.try_exists()?, "Already exists: {}", path.display());
+        ensure!(
+            !path.try_exists()? || overwrite && path.is_file(),
+            "Already exists: {}",
+            path.display()
+        );
         let parent = path.parent().context("Missing parent directory")?;
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let previous = if overwrite && path.try_exists()? {
+            let backup = tempfile::NamedTempFile::new_in(parent)?;
+            fs::copy(&path, backup.path())?;
+            tmp.as_file()
+                .set_permissions(path.metadata()?.permissions())?;
+            Some(backup)
+        } else {
+            None
+        };
         tmp.write_all(&data)?;
-        staged.push((path, tmp));
+        staged.push((path, tmp, previous));
     }
-    let mut created: Vec<(PathBuf, File)> = vec![];
-    for (path, tmp) in staged {
-        match tmp.persist_noclobber(&path) {
-            Ok(file) => created.push((path, file)),
+    let mut published: Vec<(PathBuf, File, Option<tempfile::NamedTempFile>)> = vec![];
+    for (path, tmp, backup) in staged {
+        let result = if backup.is_some() {
+            tmp.persist(&path)
+        } else {
+            tmp.persist_noclobber(&path)
+        };
+        match result {
+            Ok(file) => published.push((path, file, backup)),
             Err(err) => {
-                for (path, file) in created.into_iter().rev() {
+                for (path, file, backup) in published.into_iter().rev() {
                     let handle = same_file::Handle::from_file(file)?;
                     if same_file::Handle::from_path(&path).is_ok_and(|current| current == handle) {
-                        fs::remove_file(path)?;
+                        if let Some(backup) = backup {
+                            backup.persist(path)?;
+                        } else {
+                            fs::remove_file(path)?;
+                        }
                     }
                 }
                 return Err(err).with_context(|| format!("Importing {}", path.display()));
@@ -381,6 +430,26 @@ pub fn import(
         }
     }
     Ok(())
+}
+
+pub fn in_other_group_prefix(
+    root: &Path,
+    cfg: &AutoschematicConfig,
+    prefix: &str,
+    physical: &Path,
+) -> Result<bool> {
+    if let Some(group) = &cfg.prefixes[prefix].resource_group {
+        for (other, p) in &cfg.prefixes {
+            if other != prefix
+                && p.resource_group.as_ref() == Some(group)
+                && (root.join(under_prefix(other, physical)?).try_exists()?
+                    || root.join(output_path(other, physical)).try_exists()?)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn output_path(prefix: &str, address: &Path) -> PathBuf {
@@ -439,6 +508,38 @@ mod tests {
             read(dir.path(), Path::new(CONFIG))?,
             starter_config("infra", &["k8s".into()])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_config_keeps_the_project_open_and_recovers_after_correction() -> Result<()> {
+        let dir = tempdir()?;
+        create(dir.path(), "infra", &["k8s".into()])?;
+        fs::write(
+            dir.path().join(CONFIG),
+            "AutoschematicConfig(prefixes: broken)",
+        )?;
+        let broken = open(dir.path())?;
+        assert_eq!(broken.root, dir.path().canonicalize()?);
+        assert!(broken.prefixes.is_empty());
+        assert!(
+            broken
+                .config_error
+                .as_deref()
+                .unwrap()
+                .contains("Parsing autoschematic.ron")
+        );
+        assert_eq!(
+            read(dir.path(), Path::new(CONFIG))?,
+            "AutoschematicConfig(prefixes: broken)"
+        );
+        fs::write(
+            dir.path().join(CONFIG),
+            starter_config("infra", &["k8s".into()])?,
+        )?;
+        let recovered = open(dir.path())?;
+        assert!(recovered.config_error.is_none());
+        assert_eq!(recovered.prefixes["infra"], ["k8s"]);
         Ok(())
     }
 
@@ -592,6 +693,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn scoped_import_replaces_existing_definitions_and_output_maps() -> Result<()> {
+        let dir = tempdir()?;
+        create(dir.path(), "/", &["k8s".into()])?;
+        let address = Path::new("k8s/named.ron");
+        let physical = Path::new("k8s/123.ron");
+        for value in ["before", "after"] {
+            write_import(
+                dir.path(),
+                "/",
+                "k8s",
+                physical,
+                address,
+                value.as_bytes(),
+                [(String::from("id"), String::from(value))]
+                    .into_iter()
+                    .collect(),
+                true,
+            )?;
+        }
+        assert_eq!(read(dir.path(), address)?, "after");
+        let outputs = fs::read_to_string(dir.path().join(output_path("/", address)))?;
+        assert!(outputs.contains("after"));
+        assert!(!outputs.contains("before"));
+        assert!(dir.path().join(output_path("/", physical)).is_file());
+        Ok(())
+    }
+
     #[test]
     fn import_cannot_write_through_a_link_in_the_prefix() -> Result<()> {
         let project = tempdir()?;

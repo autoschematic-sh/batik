@@ -50,7 +50,7 @@ ColumnLayout {
         }
         const end = a.length - tail
         return "<span style='white-space:pre'>" + html(a.slice(0, start)) + "<span style='background-color:" +
-            (left ? "#69403c" : "#3c5944") + "'>" + html(a.slice(start, end)) + "</span>" + html(a.slice(end)) + "</span>"
+            (left ? Theme.removedWord : Theme.addedWord) + "'>" + html(a.slice(start, end)) + "</span>" + html(a.slice(end)) + "</span>"
     }
     FontMetrics { id: fontMetrics; font.family: Theme.mono; font.pixelSize: 12 }
     readonly property real localWidth: widthFor(localLines)
@@ -123,7 +123,7 @@ ColumnLayout {
                         readonly property int line: (leftSide ? pair.span.remote : pair.span.local) + pair.offset
                         width: leftSide ? review.leftWidth : pair.width - review.leftWidth
                         height: pair.height
-                        color: !pair.span.changed ? Theme.paper : !present ? "#212527" : leftSide ? "#392a2a" : "#26372e"
+                        color: !pair.span.changed ? Theme.paper : !present ? Theme.sidebar : leftSide ? Theme.deletion : Theme.addition
                         Text {
                             width: 35; anchors.verticalCenter: parent.verticalCenter
                             text: side.present ? side.line + 1 : ""; horizontalAlignment: Text.AlignRight
@@ -132,7 +132,7 @@ ColumnLayout {
                         Text {
                             x: 40; anchors.verticalCenter: parent.verticalCenter
                             text: pair.span.changed && side.present ? (side.leftSide ? "−" : "+") : ""
-                            color: side.leftSide ? "#e3aa9d" : "#a9d0b1"; font.family: Theme.mono
+                            color: side.leftSide ? Theme.removed : Theme.added; font.family: Theme.mono
                         }
                         Item {
                             x: 56; width: Math.max(0, parent.width - x - 3); height: parent.height; clip: true

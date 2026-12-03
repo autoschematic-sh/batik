@@ -4,27 +4,43 @@ Batik is a Rust and Qt desktop workbench for Autoschematic. A project is a Git w
 
 ## Run
 
-Build on Linux with Rust, a C++ toolchain, CMake, protoc, and Qt 6.10 or later. QtBridge needs Qt Base development and private headers, Qt Declarative development headers, and the Qt Quick Controls and Dialogs modules. Set `QMAKE=qmake6` if your default qmake belongs to Qt 5. Install a terminal editor for embedded editing.
+Build on Linux with Rust, a C++ toolchain, CMake, protoc, and Qt 6.10 or later. QtBridge needs Qt Base development and private headers, Qt Declarative development headers, and the Qt Quick Controls and Dialogs modules. Set `QMAKE=qmake6` if your default qmake belongs to Qt 5. Install Neovim for the embedded read-only viewer.
 
 ```sh
 cargo run --locked
 cargo run --locked -- /path/to/your/repository
 ```
 
+Invalid `autoschematic.ron` does not prevent opening the working tree: Batik opens the configuration in the viewer and shows parse errors in Output. Fix the file externally and Batik reloads it automatically. Connector operations wait for a valid configuration.
+
 Launching without a folder shows recent projects. **File → Open project** uses the system folder chooser. On KDE, Batik prefers KDialog. On GTK desktops, it prefers Zenity. Qt handles folder selection when neither helper is available.
 
-## Review a resource
+## Inspect a project
 
-1. Open **Remote** and select a prefix and connector. Batik remembers the last selection for the project. The resource count and fetch time identify the cached inventory. **F5** lists again. **Show output** streams connector activity and errors.
-2. Filter by any part of a resource address. Select a result to fetch its definition. **Import file** creates its working-tree definition and any Autoschematic output maps and physical-to-virtual pointer that the connector supplies. Import uses the connector's virtual address and preserves existing files.
-3. From **Files**, right-click a resource and compare it with its connector. The left pane shows the fetched definition. The right pane shows the working tree. Each side has its own line numbers and horizontal scroll. Vertical movement is shared. Drag the divider to resize the panes, use **F7** or **Shift+F7** to step between changes, or use **Ctrl+B** to give the comparison the whole window.
-4. Choose **Edit local** to open the selected terminal editor. Save and exit to return to the comparison and fetch the resource again. Imports and saves leave changes unstaged for Git review. Use the Autoschematic CLI to plan and apply staged changes.
+Open files from the activity rail. Each file has its own read-only Neovim session. Its cursor, search and scroll position survive tab switches. Double-click a tab or use its context menu to pin it. The preferences gear controls the agent sidebar, which reserves space for a future integration. Choose a saved color theme from **Theme** or **Preferences**, including Solarized Dark/Light, Dracula, Nord, Gruvbox, Catppuccin, One Dark and GitHub Light. The palette applies to the workbench, terminal and source viewers.
+
+**Remote resources** lists the selected prefix and connector. Select a resource for a snapshot. From the snapshot tab's context menu, open its comparison if a local definition exists. From **Files**, right-click a resource and choose **Rescan Infra** to fetch a fresh comparison. Batik resolves the owner using the connector's prefix-relative `filter()` result. It caches claims and misses per connector process. Adding a connector lets it check previously unclaimed addresses again. The file tree uses distinct icons for configured prefixes, resources and connector-specific files.
+
+Right-click a project folder and choose **Scan Infra from Here** to import the remote definitions under it with overwrite enabled. The project-folder menu scans the entire repository. Scan writes definitions and Autoschematic output maps into the working tree and leaves them unstaged. The single-file import in **Remote resources** preserves existing files. **Show output** displays progress and errors.
+
+**Running connectors** groups Batik's live processes by prefix and shows CPU usage and memory. **Prefix builder** shows prefix layout and creates or removes prefix configurations. Its **Manage Connectors** button opens a main-pane tab for adding and removing connectors, checking local availability and running the project-wide `autoschematic install` command. Removing a prefix or connector changes the configuration and leaves files and shared installed packages on disk. The offline package list contains the names, versions and protocols from the [Autoschematic connector catalogue](https://autoschematic.sh/catalogue/).
+
+## Trace a proposed change
+
+Open **Resource map** from the activity rail (**Ctrl+Shift+M**). For example, before replacing a shared VPC, select its definition and look under **Used by**. An EC2 instance in another prefix can appear here when its spec contains the VPC ID from the recorded output map.
+
+- **Reads from** leads upstream to a producer. **Used by** leads downstream to a consumer. Arrows point from the producer to the consumer. The diagram shows up to three direct neighbors on each side, and the field list includes every connection. Select a neighboring file to follow the chain. The sidebar groups files connected by any number of links, and its filter searches full project paths.
+- A solid line represents a declared `out://address[key]` reference in the consumer’s prefix. Batik follows physical-to-virtual pointers and flags an unrecorded output key. A dashed line represents a whole string field that equals exactly one recorded output value anywhere in the project. Multiple candidate outputs appear under **Needs review** and leave the groups separate. The **to review** filter finds files with competing matches, unresolved references, or read errors.
+- Each field connection shows the output key, the reading field, and the evidence. **Line** opens the consumer at the referenced line. **Open use** opens the definition when the decoder cannot supply a source position. If the file has changed since the scan, Batik opens its current contents and flags the change. Select the map tab to return to the resource you were investigating.
+- Use Neovim’s `/` search in local files. In remote snapshots or the fallback text viewer, **Ctrl+F** opens literal search.
+
+The map scans saved RON, JSON, and YAML definitions in configured prefixes, including untracked files that Git would show. It reads Autoschematic’s `.autoschematic/<prefix>/<address>.out.json` files directly, including ignored output maps. A recorded output can appear even when its definition is absent. Opening the map or pressing **F5** there refreshes this local snapshot. Parse and read failures are available under **Scan issues**. Live state is available through **Rescan Infra** and **Remote resources**.
 
 ## Terminal and editor
 
 Open **View → Project terminal** or press **Ctrl+Shift+T** from the workbench to start a shell in the project root. Run commands such as `autoschematic --help` there. The panel's **Output** tab shows connector activity. The **Terminal** tab retains the shell and its scrollback when you switch tabs or hide the panel.
 
-Choose **View → Select terminal editor** to pick an installed editor or enter an executable with arguments. Batik starts with `$VISUAL` or `$EDITOR` when available and also suggests installed terminal editors. Choose `nvim --clean` for a clean Neovim session or `nvim` to load your configuration. Neovim's `:w`, `:wq`, and Batik's **Save** action use the guarded write path. Other editors work on a temporary draft, which Batik applies after a successful exit. The save path checks for external file changes and validates `autoschematic.ron`. The inspector and save path support UTF-8 text up to 2 MiB.
+Batik launches `nvim --clean -R -M` for local UTF-8 text files up to 2 MiB. The isolated viewer enables syntax highlighting and starts `autoschematic-lsp` for RON, JSON and YAML when available. Press **K** or pause the mouse/cursor over a symbol for hover documentation. Files remain read-only. If Neovim is unavailable, the file opens in the built-in read-only preview.
 
 Use **Ctrl+Shift+C** to copy a selection and **Ctrl+Shift+V** to paste. Mouse-aware programs receive terminal mouse events. Hold **Shift** during a drag to select terminal text, or while scrolling to browse shell history.
 
@@ -37,7 +53,7 @@ cargo install --locked autoschematic-connector-k8s --version 0.14.0
 cargo install --locked autoschematic-connector-github --version 0.14.0
 ```
 
-Existing projects can use other compatible connectors and installation specs, including `Binary` and `CargoLocal`. Edit `autoschematic.ron` to add a connector or prefix. **Autoschematic → New file from template** asks the selected connector for its own configuration and resource templates. Choose a template, edit its prefix-relative path, and review its contents before creating the file. This works before connector initialization for connectors that supply offline templates.
+Existing projects can use other compatible connectors and installation specs, including `Binary` and `CargoLocal`. The builder preserves existing custom connector specifications, comments, environments and unrelated prefix settings.
 
 The Kubernetes connector resolves the current context from kubeconfig and uses `k8s/default/` in its addresses. Its definitions omit runtime fields such as pod status and resource version. To work with several clusters, give each prefix its own kubeconfig. For example, a prefix in `autoschematic.ron` can contain the following entry.
 
@@ -52,20 +68,28 @@ The Kubernetes connector resolves the current context from kubeconfig and uses `
 
 ## Operational intent
 
-Take an engineer investigating a deployment whose running image differs from the one in Git. Five questions guided this pass.
+For a shared-network change, a network engineer proposing a VPC replacement needs to identify which application definitions warrant review.
 
-| Question | Consequence for Batik |
+| Question | Design consequence |
 | --- | --- |
-| Why inspect the resource? | Establish what the connector observes in the affected environment. Fetch the selected resource on demand. |
-| Why identify the source of that observation? | The same path can exist in staging and production. Keep the prefix, connector, and fetch time with the snapshot. |
-| Why put the snapshot beside the working tree? | The engineer needs to locate the changed field and decide which value belongs in Git. Align the lines and highlight the changed text. |
-| Why keep editing in that comparison workflow? | The engineer can correct the definition with familiar commands and recheck it against a fresh observation before moving on. |
-| Why finish in the working tree? | The next person reviewing or deploying the change needs a reproducible definition and its resource identity. Preserve connector mappings and leave a Git change ready for review. |
-
-The connector owns resource addressing and serialization. Batik owns the inspection session and local edit. Git carries the engineer's decision into review, and Autoschematic's plan and apply workflow owns deployment.
+| Why open the VPC before editing it? | Identify consumers of its current identity. Open the map from the definition and show outgoing uses. |
+| Why search beyond the network folder? | An application team can copy the same ID into a different account or provider’s spec. Index every configured prefix together and keep each path visible. |
+| Why distinguish evidence types? | A declared reference and a copied literal carry different confidence. Show the reference or value and surface competing producers. |
+| Why follow the connection into the viewer? | The consumer’s field tells its owner what to review. Open that exact use and keep the investigation available in its tab. |
+| Why derive the groups again after a scan? | A changed field can move a consumer between groups. Saved definitions and output maps let the next engineer reproduce the investigation from the working tree. |
 
 ## Implementation
 
-Rust uses the configuration types and connector runtime from `autoschematic-core` 0.14.2. Remote requests run in cancellable worker processes rooted in the selected repository. QtBridge embeds the QML interface. The editor and shell share a PTY engine backed by `alacritty_terminal` and a native `TerminalSurface` that draws changed rows through the Qt Quick scene graph. Neovim's MessagePack-RPC connection carries editor state and guarded saves over a private local socket.
+Rust uses the configuration types and connector runtime from `autoschematic-core` 0.14.2. A persistent worker runs in each open repository's directory and owns its connector processes. Closing the project releases those processes and their filter caches. QtBridge embeds the QML interface. Read-only Neovim and the project shell share a PTY engine backed by `alacritty_terminal` and a native `TerminalSurface` that draws changed rows through the Qt Quick scene graph.
 
 `TerminalSurface` uses its window's scene graph and owns its nodes with the item. Additional renderers can attach as sibling Qt Quick items, with device and texture integration scoped to the renderer that needs it.
+
+Run the Rust suite with `cargo test --locked`. The Qt Quick interaction tests run headlessly with Qt’s test runner.
+
+```sh
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software qmltestrunner-qt6 -input tests/ui
+```
+
+## Packaging
+
+See [packaging/README.md](packaging/README.md) for native packaging and mandatory macOS notarization, and [website/README.md](website/README.md) for the existing batik.sh download integration. The manual Desktop builds workflow prepares Linux and both Mac architectures. Native Windows and connector binary distribution still need upstream work, tracked in [agent_todo/release_work.md](agent_todo/release_work.md).

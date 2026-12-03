@@ -1,0 +1,70 @@
+name: Desktop builds
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            qt-host: linux
+            qt-arch: linux_gcc_64
+          - runner: getmac
+            target: x86_64-apple-darwin
+            qt-host: mac
+            qt-arch: clang_64
+          - runner: getmac
+            target: aarch64-apple-darwin
+            qt-host: mac
+            qt-arch: clang_64
+        # Native Windows remains blocked by autoschematic-core's Unix sockets.
+        # packaging/windows.iss is ready for when the upstream transport is portable.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build protobuf-compiler libssl-dev libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libegl1 neovim
+      - name: macOS prerequisites
+        if: runner.os == 'macOS'
+        run: brew list protobuf >/dev/null 2>&1 || brew install protobuf
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.10.1"
+          host: ${{ matrix.qt-host }}
+          arch: ${{ matrix.qt-arch }}
+          cache: true
+      - name: Test native Linux build
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          cargo test --locked
+          qmltestrunner -input tests/ui
+          python3 -m unittest discover -s scripts/tests
+          node --test tests/download.test.mjs
+      - name: Build optimized binary
+        run: cargo build --release --locked --target '${{ matrix.target }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batik-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/batik
+          if-no-files-found: error
+          # These are build inputs. End-user downloads come from package-release.py.
+          retention-days: 7

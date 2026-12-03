@@ -8,9 +8,9 @@ import batik
 ApplicationWindow {
     id: win
     required property string startupPath
-    width: 1136
+    width: 1280
     height: 734
-    minimumWidth: 720
+    minimumWidth: 760
     minimumHeight: 440
     visible: true
     title: project ? project.name + " — Batik" : "Batik"
@@ -34,1106 +34,668 @@ ApplicationWindow {
         location: StandardPaths.writableLocation(StandardPaths.AppConfigLocation) + "/workspace.ini"
         property string history: "[]"
         property string scopes: "{}"
-        property string editorCommand: JSON.parse(Backend.editorChoices())[0] || ""
         property bool showExplorer: true
+        property bool showAgent: true
+        property string theme: "Batik Dark"
     }
-    readonly property var recent: {
-        try {
-            return JSON.parse(settings.history)
-        } catch (_) {
-            return []
-        }
-    }
+    readonly property var recent: JSON.parse(settings.history)
+    property var project: null
+    property string panel: "Files"
     property bool picking: false
     property bool creating: false
     property bool outputVisible: false
-    property var listings: Object.create(null)
-    property string revealAfterList: ""
-    property bool importAfterFetch: false
-    property var project: null
-    property bool remoteTree: false
+    property string note: ""
+    property string configStamp: ""
     property var targets: []
     property int targetIndex: 0
     readonly property var target: targets[targetIndex] || null
-    property string filePath: ""
-    property string physicalPath: ""
-    property string localText: ""
-    property string lastLocalPath: "autoschematic.ron"
-    property var fetched: null
-    property string mode: "Local"
-    property string operation: ""
-    property string note: ""
+    property var listings: new Map()
     property string listMessage: ""
-    property var requestScope: null
-    property var listSnapshot: null
-    readonly property bool editing: editor.active
-    readonly property bool unsaved: editor.unsaved
-    property var discardAction: null
-    property var afterSave: null
-    property var reviewAfterEdit: null
-    readonly property var filePrefix: project && filePath !== "autoschematic.ron" ? Object.keys(project.prefixes).find(p => p === "/" || filePath.startsWith(p + "/")) : null
-    readonly property var fileConnectors: filePrefix ? project.prefixes[filePrefix] : []
-    readonly property string ext: filePath.split(".").pop().toLowerCase()
-    readonly property string sourceText: mode === "Remote" && fetched ? fetched.content : localText
+    property var kinds: ({})
+    property var installations: ({})
+    property var processes: ({})
+    property var callbacks: new Map()
+    property int inspecting: 0
+    property int listing: 0
+    property int scanJob: 0
+    property int installJob: 0
+    property int statusJob: 0
+    property int classifyJob: 0
+    property var classifyPaths: []
+    property int selected: -1
+    property var snapshots: new Map()
+    readonly property var activeTab: selected >= 0 && selected < tabs.count ? tabs.get(selected) : null
+    readonly property string view: activeTab?.view || ""
+    readonly property string filePath: activeTab?.path || ""
+    property var snapshot: null
+    property string fallbackText: ""
+    readonly property var activities: [
+        {name: "Files", glyph: "files"}, {name: "Remote resources", glyph: "cloud"},
+        {name: "Resource map", glyph: "map"}, {name: "Running connectors", glyph: "pulse"},
+        {name: "Prefix builder", glyph: "builder"}]
+    ListModel { id: tabs }
 
     function error(message) {
-        errorText.text = message || "The operation failed."
+        errorText.text = message
         errorDialog.open()
     }
-    function guard(action) {
-        if (!unsaved) {
-            action()
-            return
+    function report(message) {
+        output.append(message + "\n")
+        output.terminalSelected = false
+        outputVisible = true
+        note = message.split("\n")[0]
+    }
+    function request(payload, completed) {
+        const r = JSON.parse(Backend.request(JSON.stringify(payload)))
+        if (r.error) { report(r.error); return 0 }
+        callbacks.set(r.data, completed)
+        return r.data
+    }
+    function cancel(id) {
+        if (id) { callbacks.delete(id); Backend.cancel(id) }
+    }
+    function poll() {
+        const packet = Backend.poll()
+        if (!packet) return
+        const batch = JSON.parse(packet)
+        output.append(batch.output)
+        for (const event of batch.events) {
+            if (event.stopped) {
+                const pending = Array.from(callbacks.values())
+                callbacks.clear()
+                kinds = ({})
+                for (const done of pending) done({error:event.stopped})
+                report(event.stopped)
+                continue
+            }
+            const done = callbacks.get(event.id)
+            callbacks.delete(event.id)
+            if (done) done(event)
         }
-        discardAction = action
-        discardDialog.open()
+    }
+    function classify(paths) {
+        if (project?.configError) return
+        classifyPaths = paths.filter(p => !Object.prototype.hasOwnProperty.call(kinds,p))
+        if (!classifyJob && classifyPaths.length) classifyTimer.restart()
+    }
+    function classifyNext() {
+        if (!project || !classifyPaths.length || classifyJob) return
+        const batch = classifyPaths.splice(0,32)
+        classifyJob = request({operation:"classify",paths:batch}, r => {
+            classifyJob = 0
+            if (r.data) kinds = Object.assign({},kinds,r.data)
+            if (r.error) output.append(r.error + "\n")
+            if (classifyPaths.length) classifyTimer.restart()
+        })
+    }
+    Timer { id: classifyTimer; interval: 40; onTriggered: win.classifyNext() }
+    Timer { running: !!win.project; interval: 75; repeat: true; onTriggered: win.poll() }
+    function getStatus() {
+        if (!statusJob && project && !project.configError) statusJob = request({operation:"top"}, r => {
+            statusJob = 0
+            if (r.data) {
+                processes = r.data
+                if (Object.values(processes).some(group => Object.values(group).includes("Dead"))) kinds = ({})
+            }
+            else if (r.error) report(r.error)
+        })
+    }
+    Timer { running: !!win.project && win.panel === "Running connectors" && settings.showExplorer; interval: 1500; repeat: true; onTriggered: win.getStatus() }
+    function checkInstallations() {
+        if (!project || project.configError) return
+        request({operation:"installations"}, r => { if (r.data) installations = r.data; else report(r.error) })
+    }
+    function install() {
+        if (installJob) return
+        output.terminalSelected = false
+        outputVisible = true
+        output.append("› autoschematic install\n")
+        installJob = request({operation:"install"}, r => {
+            installJob = 0
+            if (r.error) report(r.error)
+            else note = "Connector installation complete"
+            reloadProject()
+        })
     }
     function pick(create) {
-        if (picking || picker.visible)
-            return
         creating = create
-        const initial = project ? project.root : recent[0] || ""
-        const result = JSON.parse(Backend.pickFolder(picker.title, initial))
-        if (result.error)
-            error(result.error)
-        else if (result.data)
-            picking = true
-        else
-            picker.open()
+        const result = JSON.parse(Backend.pickFolder(picker.title, project?.root || recent[0] || ""))
+        if (result.error) error(result.error)
+        else if (result.data) picking = true
+        else picker.open()
     }
-    function stop() {
-        if (operation)
-            output.append("Cancelled " + operation + "\n")
-        output.append(Backend.cancel())
-        operation = ""
-        importAfterFetch = false
-    }
-    function closeProject() {
-        stop()
-        clearDocument()
-        project = null
-        targets = []
-        listings = Object.create(null)
-        output.transcript = ""
+    function clearWorkspace(closeBackend = true) {
+        classifyTimer.stop()
+        for (let i=0; i<tabs.count; ++i) if (tabs.get(i).session) Backend.closeViewer(tabs.get(i).session)
+        selected = -1
+        tabs.clear()
+        mapView.reset()
+        mapNav.reset()
+        snapshots = new Map()
+        snapshot = null
+        callbacks.clear()
+        classifyPaths = []
+        inspecting = listing = scanJob = installJob = statusJob = classifyJob = 0
+        listings = new Map()
+        kinds = ({}); installations = ({}); processes = ({})
         output.resetTerminal()
+        output.transcript = ""
         outputVisible = false
-    }
-
-    function clearDocument() {
-        endEditing()
-        reviewAfterEdit = null
-        filePath = ""
-        physicalPath = ""
-        localText = ""
-        fetched = null
-        mode = "Local"
         note = ""
+        project = null
+        if (closeBackend) Backend.closeProject()
     }
-    function endEditing() {
-        editor.stop()
-    }
-    function edit() {
-        if (!settings.editorCommand) {
-            editorPicker.startEditing = true
-            editorPicker.open()
-            return
+    function applyConfig(data) {
+        project = data
+        configStamp = Backend.configStamp()
+        if (data.configError) {
+            callbacks.clear()
+            inspecting = listing = scanJob = installJob = statusJob = classifyJob = 0
+            processes = ({}); installations = ({})
+            classifyPaths = []
+            explorer.setAddresses([])
         }
-        stop()
-        if (mode === "Diff") {
-            reviewAfterEdit = fetched.connector
-            const disk = JSON.parse(Backend.readFile(filePath))
-            if (disk.error) { error(disk.error); return }
-            localText = disk.data
-            mode = "Local"
-        }
-        editor.start(filePath, localText, settings.editorCommand)
-    }
-    function finishEdit() {
-        endEditing()
-        if (reviewAfterEdit && filePrefix) {
-            const connector = reviewAfterEdit
-            reviewAfterEdit = null
-            compare(connector)
-        }
-    }
-    function runAfterSave() {
-        const action = afterSave
-        afterSave = null
-        if (action) {
-            endEditing()
-            action()
-        }
-    }
-    function updateTargets(data) {
-        const options = []
-        for (const prefix of Object.keys(data.prefixes))
-            for (const connector of data.prefixes[prefix])
-                options.push({prefix, connector, label: prefix + "  /  " + connector})
-        const preferred = JSON.parse(settings.scopes)[data.root]
-        targets = options
-        targetIndex = Math.max(0, options.findIndex(t => JSON.stringify([t.prefix, t.connector]) === preferred))
-    }
-    function rememberTarget(index) {
-        targetIndex = index
-        const saved = JSON.parse(settings.scopes)
-        saved[project.root] = targetKey()
-        settings.scopes = JSON.stringify(saved)
+        if (!data.configError) request({operation:"sync"}, r => {if (r.error) report(r.error)})
+        const saved = JSON.parse(settings.scopes)[data.root]
+        const choices = []
+        for (const [prefix,names] of Object.entries(data.prefixes))
+            for (const connector of names) choices.push({prefix, connector, label: prefix + "   /   " + connector})
+        targets = choices
+        targetIndex = Math.max(0,choices.findIndex(t => JSON.stringify([t.prefix,t.connector]) === saved))
+        listings = new Map()
+        cancel(classifyJob); classifyJob = 0
+        cancel(listing); listing = 0
+        kinds = ({})
+        if (view === "Connectors") checkInstallations()
     }
     function openProject(path, create) {
-        const r = JSON.parse(create ? Backend.createProject(path, setup.prefix, JSON.stringify(setup.selection)) : Backend.openProject(path))
-        if (r.error) {
-            error(r.error)
-            return
-        }
-        stop()
-        if (!project || project.root !== r.data.root) {
-            output.transcript = ""
-            output.resetTerminal()
-            outputVisible = false
-        }
-        project = r.data
-        listings = Object.create(null)
-        settings.history = JSON.stringify([project.root, ...recent.filter(p => p !== project.root)].slice(0, 10))
+        const r = JSON.parse(create ? Backend.createProject(path,setup.prefix,JSON.stringify(setup.selection)) : Backend.openProject(path))
+        if (r.error) { error(r.error); return }
+        for (const id of callbacks.keys()) Backend.cancel(id)
+        clearWorkspace(false)
+        panel = "Files"
+        applyConfig(r.data)
+        settings.history = JSON.stringify([project.root,...recent.filter(p => p !== project.root)].slice(0,10))
         settings.sync()
-        updateTargets(project)
-        remoteTree = false
-        lastLocalPath = "autoschematic.ron"
         explorer.localExpanded = new Set()
-        clearDocument()
         explorer.resetTree()
         openFile("autoschematic.ron")
-        explorer.reveal(filePath)
+        if (project.configError) report(project.configError)
     }
-    function openFile(path) {
-        const r = JSON.parse(Backend.readFile(path))
-        if (r.error) {
-            error(r.error)
-            return
-        }
-        stop()
-        clearDocument()
-        filePath = path
-        lastLocalPath = path
-        localText = r.data
-        return true
-    }
-    function switchSource(remote) {
-        stop()
-        clearDocument()
-        remoteTree = remote
-        explorer.addresses = []
-        explorer.remoteDirs = Object.create(null)
-        explorer.resetTree()
-        listMessage = ""
-        listSnapshot = null
-        if (remote && target) {
-            const cached = listings[targetKey()]
-            if (cached)
-                displayListing(cached)
-            else
-                listRemote()
-        } else if (remote)
-            listMessage = "No connectors in autoschematic.ron."
-        else {
-            openFile(lastLocalPath)
-            explorer.reveal(filePath)
-        }
-    }
-    function request(kind, prefix, connector, address) {
-        output.append("› " + kind + "  " + prefix + " / " + connector + (address ? "  " + address : "") + "\n")
-        const r = JSON.parse(Backend.request(kind, prefix, connector, address))
-        if (r.error) {
-            output.append(r.error + "\n")
-            error(r.error)
-            return
-        }
-        requestScope = {prefix, connector}
-        operation = kind
-        note = ""
-    }
-    function targetKey() {
-        return JSON.stringify([target.prefix, target.connector])
-    }
-    function displayListing(snapshot) {
-        listSnapshot = snapshot
-        const paths = snapshot.paths
-        listMessage = paths.length ? "" : "No remote resources."
-        explorer.setAddresses(paths)
-        if (revealAfterList)
-            explorer.revealDirectory(revealAfterList)
-        revealAfterList = ""
-    }
-    function listRemote() {
-        listMessage = "Loading resources…"
-        request("list", target.prefix, target.connector, "")
-    }
-    function fetchResource(address, importing = false) {
-        stop()
-        clearDocument()
-        importAfterFetch = importing
-        physicalPath = address
-        request("get", target.prefix, target.connector, address)
-    }
-    function compare(connector) {
-        const addr = filePrefix === "/" ? filePath : filePath.slice(filePrefix.length + 1)
-        request("compare", filePrefix, connector, addr)
-    }
-    function receive() {
-        const s = Backend.poll()
-        if (!s)
-            return
-        const r = JSON.parse(s)
-        if (r.output)
-            output.append(r.output)
-        if (!("data" in r) && !("error" in r))
-            return
-        const scope = requestScope
-        const kind = operation
-        operation = ""
-        if (r.error) {
-            if (kind === "list")
-                listMessage = "Could not load resources."
-            importAfterFetch = false
-            output.append(r.error + "\n")
-            note = kind === "list" ? "Listing failed" : kind === "templates" ? "Templates unavailable" : "Fetch failed"
-            if (!outputVisible) output.terminalSelected = false
-            outputVisible = true
-            return
-        }
-        if (kind === "list") {
-            listings[targetKey()] = {paths: r.data.paths, time: Date.now()}
-            displayListing(listings[targetKey()])
-            return
-        }
-        if (kind === "templates") {
-            if (r.data.templates.length) templatePicker.choose(scope.prefix, scope.connector, r.data.templates)
-            else note = scope.connector + " has no file templates."
-            return
-        }
-        fetched = Object.assign({}, r.data, scope, {time: Date.now()})
-        if (fetched.exists) localText = fetched.local
-        if (kind === "get") {
-            filePath = fetched.path
-            mode = "Remote"
-            if (importAfterFetch) {
-                importAfterFetch = false
-                importFile()
-                return
+    Timer {
+        running: !!win.project; repeat: true; interval: 1200
+        onTriggered: {
+            const stamp = Backend.configStamp()
+            if (stamp !== win.configStamp) {
+                win.configStamp = stamp
+                win.reloadProject()
+                win.refreshLocal("autoschematic.ron")
             }
-        } else {
-            mode = fetched.exists ? "Diff" : "Remote"
         }
-        document.rewind()
     }
-    function refresh() {
-        if (!project)
+    function reloadProject() {
+        const r = JSON.parse(Backend.openProject(project.root))
+        if (r.error) { error(r.error); return }
+        applyConfig(r.data)
+        explorer.refreshFiles()
+        if (project.configError) {
+            openFile("autoschematic.ron")
+            report(project.configError)
             return
-        if (mode === "Diff" && fetched && filePrefix) {
-            compare(fetched.connector)
+        }
+        if (panel === "Running connectors") getStatus()
+        if (panel === "Remote resources") listRemote(true)
+    }
+    function configure(action,prefix,name) {
+        const r = JSON.parse(Backend.configure(action,prefix,name))
+        if (r.error) { error(r.error); return }
+        applyConfig(r.data)
+        explorer.refreshFiles()
+        refreshLocal("autoschematic.ron")
+        note = "Updated autoschematic.ron"
+    }
+    function choosePanel(name) {
+        settings.showExplorer = true
+        panel = name
+        if (name === "Resource map") { openMap(); return }
+        if (name === "Running connectors") getStatus()
+        if (name === "Files" || name === "Remote resources") {
+            explorer.resetTree()
+            if (name === "Remote resources") listRemote(false)
+        }
+    }
+    function tabKey(view,path,prefix = "",connector = "") {
+        return JSON.stringify([view,path,prefix,connector])
+    }
+    function findTab(key) {
+        for (let i=0; i<tabs.count; ++i) if (tabs.get(i).key === key) return i
+        return -1
+    }
+    function activate(i) {
+        if (i < 0 || i >= tabs.count) {selected = -1; snapshot = null; return}
+        selected = i
+        const t = tabs.get(i)
+        snapshot = snapshots.get(t.key) || null
+        fallbackText = snapshot?.fallback || ""
+        document.clearLocation()
+        if (t.view === "Local" && t.session) Qt.callLater(() => surface.focusTerminal())
+    }
+    function addTab(view,path,session,data,prefix = "",connector = "") {
+        const key = tabKey(view,path,prefix,connector)
+        let i = findTab(key)
+        if (data) snapshots.set(key,data)
+        if (i < 0) {
+            i = tabs.count
+            tabs.append({key,view,path,session,pinned:false})
+        }
+        activate(i)
+    }
+    function closeTab(i) {
+        if (i < 0 || i >= tabs.count) return
+        const t = tabs.get(i)
+        if (t.session) Backend.closeViewer(t.session)
+        const next = i < selected ? selected-1 : i === selected ? Math.min(i,tabs.count-2) : selected
+        snapshots.delete(t.key)
+        tabs.remove(i)
+        activate(next)
+    }
+    function pinTab(i) {
+        const key = activeTab?.key
+        const pinned = !tabs.get(i).pinned
+        tabs.setProperty(i,"pinned",pinned)
+        let firstRegular = 0
+        for (let j=0; j<tabs.count; ++j) if (j !== i && tabs.get(j).pinned) firstRegular++
+        if (firstRegular !== i) tabs.move(i,firstRegular,1)
+        if (key) activate(findTab(key))
+    }
+    function openFile(path,line = 0) {
+        cancel(inspecting); inspecting = 0
+        const key = tabKey("Local",path)
+        const i = findTab(key)
+        if (i >= 0 && !line) { activate(i); return }
+        const r = JSON.parse(Backend.openViewer(path,line))
+        let data = null
+        if (r.error) {
+            const read = JSON.parse(Backend.readFile(path))
+            if (read.error) { if (project?.configError) report(read.error); else error(read.error); return }
+            data = {fallback:read.data}
+            note = r.error
+        }
+        if (i >= 0) {
+            const old = tabs.get(i).session
+            tabs.setProperty(i,"session",r.data || 0)
+            if (old) Backend.closeViewer(old)
+        }
+        addTab("Local",path,r.data || 0,data)
+        if (line && !r.data) document.goToLine(line)
+    }
+    function refreshLocal(path) {
+        const i = findTab(tabKey("Local",path))
+        if (i < 0) return
+        const key = activeTab?.key
+        openFile(path,1)
+        if (key) activate(findTab(key))
+    }
+    function manageConnectors(prefix = "") {
+        addTab("Connectors","",0,null)
+        if (prefix) connectors.prefix = prefix
+        checkInstallations()
+    }
+    function openMap() {
+        cancel(inspecting); inspecting = 0
+        const path = view === "Local" && filePath !== "autoschematic.ron" ? filePath : ""
+        addTab("Map","",0,null)
+        mapView.enter(path)
+    }
+    function scopeKey() {return JSON.stringify([target.prefix,target.connector])}
+    function listRemote(force) {
+        if (project?.configError) { listMessage = "Fix autoschematic.ron to list resources"; return }
+        cancel(listing); listing = 0
+        explorer.setAddresses([])
+        if (!target) {listMessage = "No configured connectors"; return}
+        const key = scopeKey()
+        if (listings.has(key) && !force) {
+            explorer.setAddresses(listings.get(key))
+            listMessage = "No remote resources"
             return
         }
-        if (remoteTree) {
-            stop()
-            clearDocument()
-            if (target)
-                listRemote()
-        } else {
-            const path = filePath || "autoschematic.ron"
-            const current = JSON.parse(Backend.openProject(project.root))
-            if (current.error) {
-                error(current.error)
-                return
+        listMessage = "Listing resources…"
+        listing = request({operation:"list",prefix:target.prefix,connector:target.connector},r => {
+            listing = 0
+            if (r.error) {listMessage = "Could not list resources"; report(r.error); return}
+            listings.set(key,r.data.paths)
+            if (panel === "Remote resources" && target && scopeKey() === key) {
+                explorer.setAddresses(r.data.paths)
+                listMessage = "No remote resources"
             }
-            if (JSON.stringify(current.data.prefixes) !== JSON.stringify(project.prefixes)) {
-                openProject(project.root, false)
-                return
-            }
-            listings = Object.create(null)
-            project = current.data
-            explorer.refreshFiles()
-            openFile(path)
-        }
+        })
     }
-    function save() {
-        editor.save()
+    function inspect(payload, importing = false) {
+        cancel(inspecting)
+        note = payload.operation === "rescan" ? "Rescanning " + payload.address : "Fetching " + payload.address
+        inspecting = request(payload,r => {
+            inspecting = 0
+            if (r.error) {report(r.error); return}
+            note = ""
+            const data = r.data
+            if (importing) {importFile(data); return}
+            showSnapshot(payload.operation === "rescan" && data.exists ? "Diff" : "Remote",data)
+        })
     }
-    function showTerminal() {
+    function showSnapshot(view,data) {
+        addTab(view,data.path,0,data,data.prefix,data.connector)
+    }
+    function importFile(data) {
+        const r = JSON.parse(Backend.importFile(data.prefix,data.connector,data.physical,data.path,data.content,JSON.stringify(data.outputs)))
+        if (r.error) {report(r.error); return}
+        choosePanel("Files")
+        explorer.refreshFiles()
+        explorer.reveal(data.path)
+        openFile(data.path)
+    }
+    function scanFolder(path) {
+        if (scanJob) return
+        output.terminalSelected = false
         outputVisible = true
-        output.showTerminal()
-    }
-    function importFile() {
-        output.append("› import  " + fetched.path + "\n")
-        if (fetched.exists) {
-            const reason = "File already exists in this project."
-            output.append(reason + "\n")
-            error(reason)
-            return
-        }
-        const r = JSON.parse(Backend.importFile(fetched.prefix, fetched.connector, physicalPath, fetched.path, fetched.content, JSON.stringify(fetched.outputs || {})))
-        if (r.error) {
-            output.append(r.error + "\n")
-            error(r.error)
-            return
-        }
-        const path = fetched.path
-        remoteTree = false
-        explorer.resetTree()
-        openFile(path)
-        explorer.reveal(path)
-        note = "Imported to project"
-        output.append("Created " + path + "\n")
-    }
-    function listTarget(index, path = "") {
-        rememberTarget(index)
-        revealAfterList = path
-        delete listings[targetKey()]
-        switchSource(true)
-    }
-    function actionsForRow(path, directory) {
-        const actions = []
-        if (remoteTree) {
-            if (directory)
-                return [
-                    {
-                        label: "Refresh remote list",
-                        run: () => guard(() => refresh())
-                    }
-                ]
-            actions.push({
-                label: "Inspect remote resource",
-                run: () => guard(() => fetchResource(path))
-            })
-            actions.push({
-                label: "Import file into project",
-                run: () => guard(() => {
-                    if (path === physicalPath && fetched && !operation)
-                        importFile()
-                    else
-                        fetchResource(path, true)
-                })
-            })
-            return actions
-        }
-        if (!directory)
-            actions.push({
-                label: "Open file",
-                run: () => guard(() => openFile(path))
-            })
-        for (let i = 0; i < targets.length; ++i) {
-            const t = targets[i]
-            const inScope = t.prefix === "/" || path === t.prefix || path.startsWith(t.prefix + "/")
-            if (directory && (inScope || t.prefix.startsWith(path + "/")) || path === "autoschematic.ron") {
-                actions.push({
-                    label: "List remote resources · " + t.prefix + " / " + t.connector,
-                    run: () => guard(() => {
-                            listTarget(i, directory && inScope ? (t.prefix === "/" ? path : path.slice(t.prefix.length + 1)) : "")
-                        })
-                })
-            } else if (!directory && inScope) {
-                actions.push({
-                    label: "Compare with remote · " + t.connector,
-                    run: () => guard(() => {
-                            if (openFile(path))
-                                compare(t.connector)
-                        })
-                })
+        output.append("› Import with overwrite · " + (path || ".") + "\n")
+        note = "Scanning infrastructure…"
+        scanJob = request({operation:"scan",address:path}, r => {
+            scanJob = 0
+            explorer.refreshFiles()
+            for (let i = 0; i < tabs.count; ++i) {
+                const t = tabs.get(i)
+                if (t.view === "Local" && (!path || t.path.startsWith(path + "/"))) refreshLocal(t.path)
             }
+            if (view === "Map") mapView.refresh()
+            if (r.error) report(r.error)
+            else {note = "Imported " + r.data.count + " resources"; output.append(note + "\n")}
+        })
+    }
+    function actionsForRow(path,directory) {
+        if (panel === "Remote resources") {
+            if (directory) return [{label:"Refresh remote list",run:() => listRemote(true)}]
+            const payload = {operation:"get",prefix:target.prefix,connector:target.connector,address:path}
+            return [{label:"Open remote snapshot",run:() => inspect(payload)},
+                    {label:"Import file into project",run:() => inspect(payload,true)}]
         }
+        const scoped = Object.keys(project.prefixes).some(p => p === "/" || path === p || path.startsWith(p+"/") || directory && p.startsWith(path+"/"))
+        if (directory) return scoped ? [{label:"Scan Infra from Here",run:() => scanFolder(path)}] : []
+        const actions = [{label:"Open file",run:() => openFile(path)}]
+        if (scoped && path !== "autoschematic.ron" && (!kinds[path] || kinds[path] === "Resource"))
+            actions.push({label:"Rescan Infra",run:() => inspect({operation:"rescan",address:path})})
         return actions
     }
-    function showPicker(create) {
-        guard(() => { if (create) setup.open(); else pick(false) })
+    function refresh() {
+        if (!project) return
+        reloadProject()
+        if (view === "Map") mapView.refresh()
+        else if (view === "Local") refreshLocal(filePath)
+        else if (snapshot && view === "Diff") inspect({operation:"rescan",address:filePath})
+        else if (snapshot && view === "Remote") inspect({operation:"get",prefix:snapshot.prefix,connector:snapshot.connector,address:snapshot.physical})
     }
+
+    function applyTheme() {
+        Theme.name = settings.theme
+        const r = JSON.parse(Backend.setTheme(JSON.stringify(Theme.terminalPalette),JSON.stringify(Theme.editorPalette)))
+        if (r.error) report(r.error)
+    }
+    Connections { target: settings; function onThemeChanged() { win.applyTheme() } }
     Component.onCompleted: {
         Backend.windowReady()
-        if (startupPath.length)
-            openProject(startupPath, false)
-    }
-    onClosing: function (event) {
-        if (unsaved) {
-            event.accepted = false
-            guard(() => {
-                endEditing()
-                win.close()
-            })
-        } else
-            stop()
+        applyTheme()
+        if (startupPath) openProject(startupPath,false)
     }
     menuBar: MenuBar {
         enabled: !win.picking
-        Menu {
+        WorkbenchMenu {
             title: "&File"
-            Action {
-                text: "&New project…"
-                shortcut: StandardKey.New
-                onTriggered: win.showPicker(true)
-            }
-            Action {
-                text: "&Open project…"
-                shortcut: StandardKey.Open
-                onTriggered: win.showPicker(false)
-            }
-            Menu {
-                title: "Open &recent"
-                enabled: win.recent.length > 0
+            Action { text: "New project…"; shortcut: StandardKey.New; onTriggered: setup.open() }
+            Action { text: "Open project…"; shortcut: StandardKey.Open; onTriggered: win.pick(false) }
+            WorkbenchMenu {
+                title: "Open recent"; enabled: win.recent.length > 0
                 Repeater {
                     model: win.recent
                     MenuItem {
                         required property string modelData
-                        text: modelData
-                        onTriggered: win.guard(() => win.openProject(modelData, false))
+                        text: modelData; leftPadding: 14; rightPadding: 14; topPadding: 7; bottomPadding: 7
+                        onTriggered: win.openProject(modelData,false)
                     }
                 }
             }
             MenuSeparator {}
-            Action {
-                text: "&Save"
-                shortcut: StandardKey.Save
-                enabled: editor.canSave
-                onTriggered: win.save()
-            }
-            Action {
-                text: "Close project"
-                enabled: !!win.project
-                onTriggered: win.guard(() => win.closeProject())
-            }
-            MenuSeparator {}
-            Action {
-                text: "&Quit"
-                shortcut: StandardKey.Quit
-                onTriggered: win.close()
-            }
+            Action { text: "Close project"; enabled: !!win.project; onTriggered: win.clearWorkspace() }
+            Action { text: "Quit"; shortcut: StandardKey.Quit; onTriggered: win.close() }
         }
-        Menu {
-            title: "&View"
-            Action {
-                text: "Show explorer"
-                shortcut: "Ctrl+B"
-                enabled: !!win.project
-                checkable: true
-                checked: settings.showExplorer
-                onTriggered: settings.showExplorer = !settings.showExplorer
-            }
-            Action {
-                text: "Select terminal editor…"
-                onTriggered: {
-                    editorPicker.startEditing = false
-                    editorPicker.open()
-                }
-            }
-            Action {
-                text: "Project terminal"
-                shortcut: "Ctrl+Shift+T"
-                enabled: !!win.project
-                onTriggered: win.showTerminal()
-            }
-            MenuSeparator {}
-            Action {
-                text: "Project files"
-                enabled: !!win.project
-                onTriggered: win.guard(() => win.switchSource(false))
-            }
-            Action {
-                text: "Remote resources"
-                enabled: !!win.project
-                onTriggered: win.guard(() => win.switchSource(true))
-            }
-            Action {
-                text: "Refresh"
-                shortcut: "F5"
-                enabled: !!win.project
-                onTriggered: win.guard(() => win.refresh())
-            }
-            MenuSeparator {}
-            Action {
-                text: "Show output"
-                checkable: true
-                checked: win.outputVisible
-                enabled: !!win.project
-                onTriggered: win.outputVisible = !win.outputVisible
-            }
+        WorkbenchMenu {
+            title: "&View"; enabled: !!win.project
+            Action { text: "Explorer"; shortcut: "Ctrl+B"; checkable: true; checked: settings.showExplorer; onTriggered: settings.showExplorer = !settings.showExplorer }
+            Action { text: "Agent sidebar"; checkable: true; checked: settings.showAgent; onTriggered: settings.showAgent = !settings.showAgent }
+            Action { text: "Resource map"; shortcut: "Ctrl+Shift+M"; onTriggered: win.choosePanel("Resource map") }
+            Action { text: "Manage Connectors"; onTriggered: win.manageConnectors() }
+            Action { text: "Project terminal"; shortcut: "Ctrl+Shift+T"; onTriggered: {win.outputVisible = true; output.showTerminal()} }
+            Action { text: "Refresh"; shortcut: "F5"; onTriggered: win.refresh() }
         }
-        Menu {
-            title: "&Autoschematic"
-            implicitWidth: Math.min(win.width - 32, Math.max(270, ...win.targets.map(t => menuMeasure.advanceWidth("List resources · " + t.label) + 42)))
-            enabled: !!win.project
+        WorkbenchMenu {
+            title: "&Theme"
             Repeater {
-                model: win.targets
-                MenuItem {
-                    required property var modelData
-                    required property int index
-                    text: "List resources · " + modelData.prefix + " / " + modelData.connector
-                    onTriggered: win.guard(() => win.listTarget(index))
-                }
-            }
-            Menu {
-                title: "New file from template…"
-                enabled: win.targets.length > 0
-                Repeater {
-                    model: win.targets
-                    MenuItem {
-                        required property var modelData
-                        text: modelData.label
-                        onTriggered: win.guard(() => {
-                            win.endEditing()
-                            win.stop()
-                            win.request("templates", modelData.prefix, modelData.connector, "")
-                        })
-                    }
-                }
-            }
-            MenuSeparator {}
-            Repeater {
-                model: win.remoteTree ? [] : win.fileConnectors
+                model: Theme.names
                 MenuItem {
                     required property string modelData
-                    text: "Compare with remote · " + modelData
-                    enabled: !win.editing
-                    onTriggered: win.compare(modelData)
+                    text: modelData; checkable: true; checked: settings.theme === modelData
+                    onTriggered: {settings.theme = modelData; settings.sync()}
                 }
             }
-            Action {
-                text: "Import selected file"
-                enabled: win.remoteTree && !!win.fetched && !win.fetched.exists
-                onTriggered: win.importFile()
-            }
         }
     }
-    FontMetrics { id: menuMeasure; font: win.font }
-    ProjectSetup {
-        id: setup
-        catalogue: JSON.parse(Backend.starters())
-        onAccepted: win.pick(true)
-    }
-    Templates {
-        id: templatePicker
-        onCreateFile: (address, content) => {
-            const r = JSON.parse(Backend.createTemplate(prefix, address, content))
-            if (r.error) { win.error(r.error); return }
-            win.remoteTree = false
-            explorer.refreshFiles()
-            win.openFile(r.data)
-            explorer.reveal(r.data)
-            win.note = "Created " + r.data
-        }
-    }
-    FolderDialog {
-        id: picker
-        title: win.creating ? "Choose an empty folder for the new project" : "Open Autoschematic project"
-        onAccepted: win.openProject(Backend.folderPath(selectedFolder.toString()), win.creating)
-    }
+    Shortcut { sequence: StandardKey.Close; enabled: !!win.activeTab && !win.activeTab.pinned; onActivated: win.closeTab(win.selected) }
+    Shortcut { sequence: "Ctrl+Tab"; enabled: tabs.count > 1; onActivated: win.activate((win.selected+1)%tabs.count) }
+    Shortcut { sequence: StandardKey.Find; enabled: document.visible; onActivated: document.findInFile() }
+    ProjectSetup { id: setup; catalogue: JSON.parse(Backend.starters()); onAccepted: win.pick(true) }
+    FolderDialog { id: picker; title: win.creating ? "Choose an empty folder for the new project" : "Open Autoschematic project"; onAccepted: win.openProject(Backend.folderPath(selectedFolder.toString()),win.creating) }
     Timer {
-        interval: 75
-        repeat: true
-        running: win.picking
+        running: win.picking; interval: 75; repeat: true
         onTriggered: {
-            const s = Backend.pollPicker()
-            if (!s)
-                return
+            const reply = Backend.pollPicker()
+            if (!reply) return
             win.picking = false
-            const r = JSON.parse(s)
-            if (r.error)
-                win.error(r.error)
-            else if (r.data)
-                win.openProject(r.data, win.creating)
+            const r = JSON.parse(reply)
+            if (r.error) win.error(r.error)
+            else if (r.data) win.openProject(r.data,win.creating)
         }
     }
     Dialog {
-        id: errorDialog
-        title: "Batik"
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(520, win.width - 64)
-        standardButtons: Dialog.Ok
-        contentItem: TextEdit {
-            id: errorText
-            color: Theme.ink
-            font.family: Theme.sans
-            font.pixelSize: 13
-            wrapMode: TextEdit.Wrap
-            textFormat: TextEdit.PlainText
-            readOnly: true
-            selectByMouse: true
-        }
+        id: errorDialog; title: "Batik"; modal: true; anchors.centerIn: parent
+        width: Math.min(520,win.width-64); standardButtons: Dialog.Ok
+        contentItem: TextEdit { id: errorText; color: Theme.ink; wrapMode: TextEdit.Wrap; textFormat: TextEdit.PlainText; readOnly: true; selectByMouse: true }
     }
-    Dialog {
-        id: editorPicker
-        title: "Select terminal editor"
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(480, win.width - 64)
-        property bool startEditing: false
-        property string validationError: ""
-        function choose() {
-            const command = editorCommand.editText.trim()
-            const result = JSON.parse(Backend.validateEditor(command))
-            if (result.error) {
-                validationError = result.error
-                return
-            }
-            settings.editorCommand = command
-            close()
-            if (startEditing)
-                win.edit()
-        }
-        onOpened: {
-            validationError = ""
-            editorCommand.model = JSON.parse(Backend.editorChoices())
-            editorCommand.editText = settings.editorCommand
-            editorCommand.forceActiveFocus()
-        }
-        contentItem: ColumnLayout {
-            ComboBox {
-                id: editorCommand
-                Layout.fillWidth: true
-                editable: true
-                Accessible.name: "Terminal editor command"
-                onAccepted: editorPicker.choose()
-            }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: "Enter an executable and any arguments. Save and exit in the editor to finish."
-                color: Theme.secondary
-            }
-            Label {
-                Layout.fillWidth: true
-                visible: text.length > 0
-                wrapMode: Text.Wrap
-                text: editorPicker.validationError
-                color: Theme.warning
-            }
-        }
-        footer: DialogButtonBox {
-            Button {
-                text: "Select"
-                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
-                onClicked: editorPicker.choose()
-            }
-            standardButtons: Dialog.Cancel
-            onRejected: editorPicker.reject()
-        }
-    }
-    Dialog {
-        id: discardDialog
-        implicitWidth: Math.min(win.width - 64, 380)
-        title: editor.canSave ? "Save changes before leaving?" : "Leave the terminal editor?"
-        modal: true
-        anchors.centerIn: parent
-        standardButtons: (editor.canSave ? Dialog.Save : 0) | Dialog.Discard | Dialog.Cancel
-        onAccepted: {
-            win.afterSave = win.discardAction
-            win.discardAction = null
-            win.save()
-        }
-        onRejected: win.discardAction = null
-        Label {
-            text: win.filePath
-            color: Theme.secondary
-        }
-        onDiscarded: {
-            const action = win.discardAction
-            win.discardAction = null
-            if (action)
-                action()
-        }
-    }
-    Timer {
-        interval: 60
-        repeat: true
-        running: win.operation !== ""
-        onTriggered: win.receive()
-    }
-
-    Launcher {
-        anchors.fill: parent
-        recent: win.recent
-        visible: !win.project
-        enabled: !win.picking
-        onPickRequested: create => win.showPicker(create)
-        onRecentRequested: path => win.openProject(path, false)
-    }
+    Launcher { anchors.fill: parent; recent: win.recent; visible: !win.project; enabled: !win.picking; onPickRequested: create => {if (create) setup.open(); else win.pick(false)}; onRecentRequested: path => win.openProject(path,false) }
 
     ColumnLayout {
-        anchors.fill: parent
-        spacing: 0
-        visible: !!win.project
-        enabled: !win.picking
-        SplitView {
-            orientation: Qt.Vertical
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+        anchors.fill: parent; spacing: 0; visible: !!win.project; enabled: !win.picking
+        RowLayout {
+            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
+            Rectangle {
+                Layout.preferredWidth: 48; Layout.fillHeight: true; color: Theme.paper
+                ColumnLayout {
+                    anchors.fill: parent; spacing: 0
+                    Repeater {
+                        model: win.activities
+                        ActivityButton {
+                            required property var modelData
+                            text: modelData.name; glyph: modelData.glyph
+                            selected: settings.showExplorer && win.panel === text
+                            onClicked: win.choosePanel(text)
+                        }
+                    }
+                    Item { Layout.fillHeight: true }
+                    ActivityButton { text: "Preferences"; glyph: "gear"; selected: settings.showExplorer && win.panel === text; onClicked: win.choosePanel(text) }
+                }
+            }
             SplitView {
                 id: split
-                SplitView.fillHeight: true
-                SplitView.minimumHeight: 170
-                handle: Rectangle {
-                    implicitWidth: 1
-                    color: SplitHandle.hovered || SplitHandle.pressed ? Theme.accent : Theme.line
-                    containmentMask: Item {
-                        x: -3
-                        width: 7
-                        height: split.height
-                    }
-                }
+                Layout.fillWidth: true; Layout.fillHeight: true
+                handle: ResizeHandle {}
                 Rectangle {
-                    visible: settings.showExplorer
-                    color: Theme.sidebar
-                    SplitView.minimumWidth: 200
-                    SplitView.preferredWidth: 270
-                    SplitView.maximumWidth: win.width * 0.55
+                    visible: settings.showExplorer; color: Theme.sidebar
+                    SplitView.preferredWidth: win.width < 900 ? 200 : 252
+                    SplitView.minimumWidth: 160; SplitView.maximumWidth: Math.max(200,win.width * 0.42)
                     ColumnLayout {
-                        anchors.fill: parent
-                        spacing: 0
+                        anchors.fill: parent; spacing: 0
                         RowLayout {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 16
-                            Layout.rightMargin: 8
-                            Layout.preferredHeight: 45
-                            Text {
-                                text: "Explorer"
-                                font.family: Theme.sans
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                                color: Theme.ink
-                                Layout.fillWidth: true
-                            }
-                            Tool {
-                                glyph: "refresh"
-                                hint: "Refresh (F5)"
-                                onClicked: win.guard(() => win.refresh())
-                            }
+                            Layout.fillWidth: true; Layout.preferredHeight: 38; Layout.leftMargin: 14; Layout.rightMargin: 7
+                            Label { Layout.fillWidth: true; text: win.panel; font.weight: Font.DemiBold; color: Theme.ink }
+                            Tool { visible: win.panel !== "Preferences"; glyph: "refresh"; hint: "Refresh"; onClicked: win.refresh() }
                         }
-                        RowLayout {
-                            Layout.leftMargin: 10
-                            Layout.bottomMargin: 10
-                            spacing: 3
-                            Tool {
-                                text: "Files"
-                                active: !win.remoteTree
-                                onClicked: {
-                                    if (win.remoteTree)
-                                        win.guard(() => win.switchSource(false))
-                                }
-                            }
-                            Tool {
-                                text: "Remote"
-                                active: win.remoteTree
-                                onClicked: {
-                                    if (!win.remoteTree)
-                                        win.guard(() => win.switchSource(true))
-                                }
-                            }
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
+                        Tool {
+                            visible: win.panel === "Files"; Layout.leftMargin: 4; Layout.topMargin: 5
+                            text: win.project?.name || ""; glyph: win.project?.prefixes["/"] ? "prefix" : "folder"
+                            hint: "Project folder actions"; onClicked: rootMenu.popup()
+                            WorkbenchMenu { id: rootMenu; Action { text: "Scan Infra from Here"; enabled: win.targets.length > 0 && !win.scanJob; onTriggered: win.scanFolder("") } }
+                            TapHandler { acceptedButtons: Qt.RightButton; onTapped: rootMenu.popup() }
                         }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            height: 1
-                            color: Theme.line
-                        }
-                        Text {
-                            visible: !win.remoteTree
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 15
-                            Layout.topMargin: 13
-                            Layout.bottomMargin: 7
-                            text: win.project ? win.project.name : ""
-                            font.family: Theme.mono
-                            font.pixelSize: 11
-                            font.weight: Font.DemiBold
-                            color: Theme.secondary
-                            elide: Text.ElideRight
-                        }
-                        ComboBox {
-                            id: targetBox
-                            visible: win.remoteTree && win.targets.length > 0
-                            Layout.fillWidth: true
-                            Layout.margins: 10
-                            implicitHeight: 29
-                            model: win.targets
-                            textRole: "label"
-                            currentIndex: win.targetIndex
+                        WorkbenchCombo {
+                            visible: win.panel === "Remote resources" && win.targets.length > 0
+                            Layout.fillWidth: true; Layout.margins: 10
+                            model: win.targets; textRole: "label"; currentIndex: win.targetIndex
                             Accessible.name: "Prefix and connector"
-                            font.family: Theme.mono
-                            font.pixelSize: 12
-                            onActivated: function (index) {
-                                win.guard(() => {
-                                    win.rememberTarget(index)
-                                    win.switchSource(true)
-                                })
+                            onActivated: i => {
+                                win.targetIndex = i
+                                const saved = JSON.parse(settings.scopes)
+                                saved[win.project.root] = win.scopeKey()
+                                settings.scopes = JSON.stringify(saved)
+                                win.listRemote(false)
                             }
-                        }
-                        Label {
-                            visible: win.remoteTree && !!win.listSnapshot
-                            Layout.leftMargin: 14
-                            Layout.bottomMargin: 5
-                            text: win.listSnapshot ? win.listSnapshot.paths.length + " resources · " + Qt.formatTime(new Date(win.listSnapshot.time), "hh:mm:ss") : ""
-                            color: Theme.muted
-                            font.pixelSize: 11
                         }
                         Explorer {
-                            id: explorer
-                            actionsForRow: win.actionsForRow
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            remote: win.remoteTree
-                            prefixes: win.project ? win.project.prefixes : ({})
-                            selectedPath: win.remoteTree ? win.physicalPath : win.filePath
-                            emptyMessage: win.remoteTree ? win.listMessage : ""
-                            onChosen: path => win.guard(() => win.remoteTree ? win.fetchResource(path) : win.openFile(path))
+                            id: explorer; visible: win.panel === "Files" || win.panel === "Remote resources"
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            remote: win.panel === "Remote resources"; prefixes: win.project?.prefixes || ({})
+                            selectedPath: remote ? win.snapshot?.physical || "" : win.filePath; filesystem: Backend
+                            kinds: win.kinds; actionsForRow: win.actionsForRow
+                            emptyMessage: remote ? win.listMessage : ""
+                            onFilesShown: paths => win.classify(paths)
+                            onChosen: path => remote ? win.inspect({operation:"get",prefix:win.target.prefix,connector:win.target.connector,address:path}) : win.openFile(path)
                             onProblem: message => win.error(message)
                         }
+                        MapNavigator {
+                            id: mapNav; visible: win.panel === "Resource map"; Layout.fillWidth: true; Layout.fillHeight: true
+                            snapshot: mapView.snapshot; selectedId: mapView.selectedId
+                            onChosen: i => {win.addTab("Map","",0,null); mapView.choose(i)}
+                        }
+                        RunningConnectors { visible: win.panel === "Running connectors"; Layout.fillWidth: true; Layout.fillHeight: true; processes: win.processes }
+                        PrefixBuilder {
+                            visible: win.panel === "Prefix builder"; Layout.fillWidth: true; Layout.fillHeight: true
+                            prefixes: win.project?.prefixes || ({})
+                            enabled: !win.project?.configError && !win.installJob
+                            onChange: (action,prefix,name) => win.configure(action,prefix,name)
+                            onManage: prefix => win.manageConnectors(prefix)
+                        }
+                        ColumnLayout {
+                            visible: win.panel === "Preferences"; Layout.fillWidth: true; Layout.fillHeight: true; Layout.margins: 12
+                            Label { text: "Color theme"; color: Theme.ink }
+                            WorkbenchCombo {
+                                Layout.fillWidth: true; model: Theme.names; currentIndex: Theme.names.indexOf(settings.theme)
+                                Accessible.name: "Color theme"
+                                onActivated: i => {settings.theme = Theme.names[i]; settings.sync()}
+                            }
+                            CheckBox { text: "Show agent sidebar"; checked: settings.showAgent; onToggled: settings.showAgent = checked }
+                            Item { Layout.fillHeight: true }
+                        }
                     }
+                }
+                SplitView {
+                    orientation: Qt.Vertical; SplitView.fillWidth: true; SplitView.minimumWidth: 270
+                    handle: ResizeHandle { vertical: true }
+                    ColumnLayout {
+                        SplitView.fillHeight: true; SplitView.minimumHeight: 120; spacing: 0
+                        EditorTabs {
+                            Layout.fillWidth: true; tabs: tabs; selected: win.selected
+                            onActivated: i => {win.cancel(win.inspecting); win.inspecting = 0; win.activate(i)}
+                            onClosed: i => win.closeTab(i); onPinned: i => win.pinTab(i)
+                            onAlternate: i => {
+                                const t = tabs.get(i), data = win.snapshots.get(t.key)
+                                if (t.view === "Diff" || data?.exists) win.showSnapshot(t.view === "Diff" ? "Remote" : "Diff",data)
+                                else win.note = "This resource has no local definition"
+                            }
+                        }
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
+                        Item {
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            TerminalEditor {
+                                id: surface; anchors.fill: parent
+                                sessionId: win.view === "Local" ? win.activeTab?.session || 0 : 0
+                                onExited: id => {
+                                    if (win.activeTab?.session !== id) return
+                                    const r = JSON.parse(Backend.readFile(win.filePath))
+                                    win.fallbackText = r.data || ""
+                                    win.snapshots.set(win.activeTab.key,{fallback:win.fallbackText})
+                                    tabs.setProperty(win.selected,"session",0)
+                                    Backend.closeViewer(id)
+                                    win.note = r.error || "Neovim exited · read-only preview"
+                                }
+                            }
+                            Document {
+                                id: document; anchors.fill: parent
+                                visible: win.view === "Remote" || win.view === "Local" && !surface.sessionId
+                                syntax: win.filePath.split(".").pop().toLowerCase()
+                                source: win.view === "Remote" ? win.snapshot?.content || "" : win.fallbackText
+                            }
+                            Comparison { anchors.fill: parent; visible: win.view === "Diff"; snapshot: visible ? win.snapshot : null }
+                            ResourceMap {
+                                id: mapView; anchors.fill: parent; visible: win.view === "Map"
+                                onDefinitionRequested: (path,stamp,line) => {
+                                    const r = JSON.parse(Backend.mapSource(path,stamp))
+                                    if (r.error) {win.error(r.error); return}
+                                    win.openFile(path,r.data.current ? line : 0)
+                                    if (!r.data.current) win.note = "File changed since the map scan"
+                                }
+                            }
+                            ManageConnectors {
+                                id: connectors; anchors.fill: parent; visible: win.view === "Connectors"
+                                prefixes: win.project?.prefixes || ({}); catalogue: JSON.parse(Backend.catalogue())
+                                installations: win.installations; installing: !!win.installJob; configError: win.project?.configError || ""
+                                onChange: (action,prefix,name) => win.configure(action,prefix,name)
+                                onInstall: win.install(); onOpenConfig: win.openFile("autoschematic.ron")
+                            }
+                            Label { anchors.centerIn: parent; visible: !win.activeTab; text: "Select a file to inspect"; color: Theme.muted }
+                        }
+                    }
+                    OutputPane { id: output; visible: win.outputVisible; SplitView.preferredHeight: 172; SplitView.minimumHeight: 78; onDismissed: win.outputVisible = false; onProblem: message => win.error(message) }
                 }
                 Rectangle {
-                    SplitView.fillWidth: true
-                    SplitView.minimumWidth: 340
-                    color: Theme.paper
+                    visible: settings.showAgent; color: Theme.sidebar
+                    SplitView.preferredWidth: win.width < 900 ? 156 : 232
+                    SplitView.minimumWidth: 132; SplitView.maximumWidth: Math.max(180,win.width * 0.4)
                     ColumnLayout {
-                        visible: win.filePath !== ""
-                        anchors.fill: parent
-                        spacing: 0
+                        anchors.fill: parent; spacing: 0
                         RowLayout {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 19
-                            Layout.rightMargin: 14
-                            Layout.preferredHeight: 42
-                            spacing: 8
-                            Glyph {
-                                shape: "file"
-                                ink: Theme.muted
-                                Layout.preferredWidth: 14
-                                Layout.preferredHeight: 14
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                text: win.filePath
-                                elide: Text.ElideMiddle
-                                font.family: Theme.mono
-                                font.pixelSize: 12
-                                color: Theme.secondary
-                            }
+                            Layout.fillWidth: true; Layout.preferredHeight: 38; Layout.leftMargin: 14; Layout.rightMargin: 6
+                            Glyph { shape: "agent"; ink: Theme.secondary }
+                            Label { Layout.fillWidth: true; text: "Agent"; color: Theme.ink; font.weight: Font.DemiBold }
+                            Tool { glyph: "close"; hint: "Hide agent sidebar"; onClicked: settings.showAgent = false }
                         }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            height: 1
-                            color: Theme.line
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 17
-                            Layout.rightMargin: 12
-                            Layout.preferredHeight: 43
-                            spacing: 5
-                            Text {
-                                text: editor.active ? editor.editorName + (editor.dirty ? " · edited" : "") : win.mode
-                                font.family: Theme.sans
-                                font.pixelSize: 12
-                                font.weight: Font.DemiBold
-                                color: Theme.accent
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                visible: !!win.fetched && win.mode !== "Local"
-                                text: win.fetched ? win.fetched.prefix + " / " + win.fetched.connector + "  ·  " + Qt.formatTime(new Date(win.fetched.time), "hh:mm:ss") : ""
-                                elide: Text.ElideMiddle
-                                color: Theme.muted; font.pixelSize: 11
-                            }
-                            Item { visible: !win.fetched || win.mode === "Local"; Layout.fillWidth: true }
-                            Tool {
-                                visible: !win.editing && !win.remoteTree && win.fileConnectors.length > 0
-                                text: "Compare…"
-                                onClicked: {
-                                    if (win.fileConnectors.length === 1)
-                                        win.compare(win.fileConnectors[0])
-                                    else
-                                        compareMenu.popup()
-                                }
-                                Menu {
-                                    id: compareMenu
-                                    Repeater {
-                                        model: win.fileConnectors
-                                        MenuItem {
-                                            required property string modelData
-                                            text: modelData
-                                            onTriggered: win.compare(modelData)
-                                        }
-                                    }
-                                }
-                            }
-                            Tool {
-                                visible: !win.editing && !!win.fetched && !win.fetched.missing && win.mode !== "Remote"
-                                text: "Remote"
-                                onClicked: win.mode = "Remote"
-                            }
-                            Tool {
-                                visible: !win.editing && !!win.fetched && win.fetched.exists && win.mode !== "Diff"
-                                text: "Diff"
-                                onClicked: win.mode = "Diff"
-                            }
-                            Tool {
-                                visible: !win.editing && win.mode !== "Local" && !!win.fetched && win.fetched.exists
-                                text: "Local"
-                                onClicked: {
-                                    const r = JSON.parse(Backend.readFile(win.filePath))
-                                    if (r.error)
-                                        win.error(r.error)
-                                    else {
-                                        win.localText = r.data
-                                        win.mode = "Local"
-                                    }
-                                }
-                            }
-                            Tool {
-                                visible: !win.editing && (win.mode === "Local" || win.mode === "Diff")
-                                text: win.mode === "Diff" ? "Edit local" : "Edit"
-                                framed: true
-                                onClicked: {
-                                    win.edit()
-                                }
-                            }
-                            Tool {
-                                visible: win.editing
-                                text: "Done"
-                                onClicked: win.guard(() => win.finishEdit())
-                            }
-                            Tool {
-                                visible: editor.canSave
-                                text: "Save"
-                                primary: true
-                                onClicked: win.save()
-                            }
-                            Tool {
-                                visible: win.mode === "Remote" && !!win.fetched && !win.fetched.exists
-                                text: "Import file"
-                                framed: true
-                                onClicked: win.importFile()
-                            }
-                        }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            height: 1
-                            color: Theme.line
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            Document {
-                                id: document
-                                anchors.fill: parent
-                                source: win.sourceText
-                                syntax: win.ext
-                                visible: win.mode !== "Diff" && !editor.active
-                            }
-                            Comparison {
-                                anchors.fill: parent
-                                visible: win.mode === "Diff"
-                                snapshot: visible ? win.fetched : null
-                            }
-                            TerminalEditor {
-                                id: editor
-                                anchors.fill: parent
-                                onProblem: message => { win.afterSave = null; win.error(message) }
-                                onSaved: content => {
-                                    win.localText = content
-                                    win.fetched = null
-                                    win.note = "Saved"
-                                    if (win.filePath === "autoschematic.ron") {
-                                        const r = JSON.parse(Backend.openProject(win.project.root))
-                                        if (!r.error) {
-                                            win.project = r.data
-                                            win.updateTargets(r.data)
-                                            win.listings = Object.create(null)
-                                        }
-                                    }
-                                    if (win.afterSave) win.runAfterSave()
-                                }
-                                onFinished: win.finishEdit()
-                            }
-                        }
-                    }
-                    Text {
-                        visible: win.filePath === ""
-                        anchors.centerIn: parent
-                        text: win.operation === "get" ? "Fetching resource…" : win.remoteTree ? "Select a remote resource." : "Select a file to inspect."
-                        color: Theme.muted
-                        font.family: Theme.sans
-                        font.pixelSize: 13
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
+                        Label { Layout.margins: 14; Layout.fillWidth: true; text: "No agent connected"; font.pixelSize: 12; color: Theme.muted; wrapMode: Text.Wrap }
+                        Item { Layout.fillHeight: true }
                     }
                 }
             }
-            OutputPane {
-                id: output
-                visible: win.outputVisible
-                SplitView.preferredHeight: 160
-                SplitView.minimumHeight: 78
-                onDismissed: win.outputVisible = false
-                onProblem: message => win.error(message)
-            }
         }
+        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
         Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.line
-        }
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: 28
-            color: Theme.bar
+            Layout.fillWidth: true; implicitHeight: 27; color: Theme.bar
             RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 16
-                spacing: 7
-                Glyph {
-                    visible: branch.text !== ""
-                    shape: "branch"
-                    Layout.preferredWidth: 13
-                    Layout.preferredHeight: 13
-                }
-                Text {
-                    id: branch
-                    text: win.project ? win.project.branch : ""
-                    font.family: Theme.mono
-                    font.pixelSize: 11
-                    color: Theme.secondary
-                }
-                Text {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: 12
-                    elide: Text.ElideMiddle
-                    text: win.operation ? (win.operation === "list" ? "Listing resources…" : win.operation === "templates" ? "Loading templates…" : "Fetching remote…") : win.note
-                    font.family: Theme.sans
-                    font.pixelSize: 11
-                    color: Theme.muted
-                }
-                Tool {
-                    text: win.outputVisible ? "Hide output" : "Show output"
-                    implicitHeight: 24
-                    onClicked: win.outputVisible = !win.outputVisible
-                }
-                Tool {
-                    visible: !!win.operation
-                    text: "Cancel"
-                    implicitHeight: 22
-                    onClicked: {
-                        win.stop()
-                        win.listMessage = "Request cancelled."
-                    }
-                }
-                Text {
-                    text: win.filePath ? (win.mode === "Diff" ? "DIFF" : win.ext.toUpperCase()) : ""
-                    font.family: Theme.mono
-                    font.pixelSize: 10
-                    color: Theme.muted
-                }
-                Text {
-                    visible: win.filePath !== "" && !editor.active && win.mode !== "Diff"
-                    Layout.leftMargin: 10
-                    text: document.lineCount + (document.lineCount === 1 ? " line" : " lines")
-                    font.family: Theme.mono
-                    font.pixelSize: 10
-                    color: Theme.muted
-                }
+                anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 8; spacing: 7
+                Glyph { shape: "branch"; Layout.preferredWidth: 13; Layout.preferredHeight: 13 }
+                Label { text: win.project?.branch || ""; color: Theme.secondary; font.family: Theme.mono; font.pixelSize: 11 }
+                Label { Layout.fillWidth: true; Layout.leftMargin: 8; text: win.note || win.filePath; textFormat: Text.PlainText; elide: Text.ElideMiddle; color: Theme.muted; font.pixelSize: 11 }
+                Tool { visible: !!win.scanJob || !!win.inspecting || !!win.listing; text: "Cancel"; implicitHeight: 22; onClicked: {
+                    win.cancel(win.scanJob); win.cancel(win.inspecting); win.cancel(win.listing)
+                    win.scanJob = win.inspecting = win.listing = 0; win.note = win.listMessage = "Cancelled"; explorer.refreshFiles()
+                } }
+                Label { visible: win.view === "Local"; text: "Read-only"; color: Theme.muted; font.pixelSize: 11 }
+                Tool { text: win.outputVisible ? "Hide output" : "Show output"; implicitHeight: 24; onClicked: win.outputVisible = !win.outputVisible }
             }
         }
     }

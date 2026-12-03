@@ -1,0 +1,157 @@
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -17,14 +17,22 @@
+       <header className="header wrap">
+         <a className="brand" href="/">batik<span className="domain">.sh</span></a>
+         <nav aria-label="Main navigation">
+-          <a href="#run">Run Batik</a>
++          <a href="#download-section">Download</a>
++          <a href="#run">Build from source</a>
+           <a href="https://autoschematic.sh">Autoschematic ↗</a>
+         </nav>
+       </header>
+       <main>
+         <section className="hero wrap">
+           <h1>Batik</h1>
+-          <p className="lead">A Linux desktop workbench for Autoschematic. Browse a connector’s resources and compare a live definition with the file in your Git working tree.</p>
++          <p className="lead">A desktop workbench for Autoschematic. Browse a connector’s resources and compare a live definition with the file in your Git working tree.</p>
++          <div className="download-area" id="download-section">
++            <a id="download" className="download-button" hidden>Download Batik <span aria-hidden="true">↓</span></a>
++            <p id="download-status" role="status">Packaged downloads will appear here when the first release is published.</p>
++            <p id="release-detail"></p>
++            <ul id="downloads" aria-label="All available downloads"></ul>
++            <noscript><p>Enable JavaScript for platform detection and current download links, or follow the source build instructions below.</p></noscript>
++          </div>
+         </section>
+         <figure className="showcase wrap">
+           <div className="window">
+--- a/build.mjs
++++ b/build.mjs
+@@ -5,6 +5,8 @@
+ await mkdir('dist', { recursive: true });
+ await build({entryPoints:['src/App.jsx'],bundle:true,platform:'node',format:'esm',packages:'external',outfile:'dist/app.mjs',jsx:'automatic'});
+ const { default: App } = await import('./dist/app.mjs');
+-const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Batik is a desktop workbench for inspecting Autoschematic resources and comparing them with your working tree."><meta name="theme-color" content="#191c1e"><title>Batik — an Autoschematic workbench</title><link rel="stylesheet" href="/style.css"></head><body><div id="root">' + renderToStaticMarkup(React.createElement(App)) + '</div></body></html>';
++const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Batik is a desktop workbench for inspecting Autoschematic resources and comparing them with your working tree."><meta name="theme-color" content="#191c1e"><title>Batik — an Autoschematic workbench</title><link rel="stylesheet" href="/style.css"><script type="module" src="/download.mjs"></script></head><body><div id="root">' + renderToStaticMarkup(React.createElement(App)) + '</div></body></html>';
+ await writeFile('dist/index.html', html);
+ await copyFile('public/style.css','dist/style.css');
++
++for (const asset of ['download.mjs', 'releases.json']) await copyFile(`public/${asset}`, `dist/${asset}`);
+--- a/configmap.mjs
++++ b/configmap.mjs
+@@ -1,4 +1,4 @@
+ import { readFile } from 'node:fs/promises';
+-const data = Object.fromEntries(await Promise.all(['index.html', 'style.css'].map(async name => [name, await readFile(`dist/${name}`, 'utf8')])));
++const data = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'download.mjs', 'releases.json'].map(async name => [name, await readFile(`dist/${name}`, 'utf8')])));
+ // JSON is valid YAML and can be used directly as a Kubernetes manifest.
+ console.log(JSON.stringify({apiVersion:'v1',kind:'ConfigMap',metadata:{name:'batik-site',namespace:'rhythm-nebula'},data}, null, 2));
+--- a/public/style.css
++++ b/public/style.css
+@@ -1 +1,4 @@
+ :root{color-scheme:dark;--bg:#191c1e;--panel:#202426;--ink:#e2e5df;--muted:#a2aeaa;--accent:#b9d2b4;--line:#363b3d}*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif}a{color:inherit;text-decoration:none}a:focus-visible{outline:2px solid var(--accent);outline-offset:5px}.wrap{width:min(1160px,calc(100% - 64px));margin:auto}.header{height:90px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}.brand{font-weight:700;letter-spacing:-.05em;font-size:22px}.domain{color:var(--muted);font-weight:400}.mark{display:inline-grid;place-items:center;background:var(--accent);color:#191c1e;width:28px;height:28px;font:700 21px Georgia,serif;letter-spacing:-.16em;margin-right:9px}.mark span{color:#52684e}nav{display:flex;gap:34px;font-size:13px;color:#c1c9c4}nav a:hover,.textlink:hover,footer a:hover{color:var(--accent)}.hero{padding:111px 0 75px}.eyebrow,.kicker,.small-label,.aside-label,.pane-title,.caption,.code-head,.footer>span{font:600 10px/1.4 'IBM Plex Mono',monospace;letter-spacing:.13em}.eyebrow,.kicker{color:var(--accent)}.dot{display:inline-block;width:7px;height:7px;background:var(--accent);border-radius:50%;margin-right:9px}h1,h2,h3,p{margin:0}h1{font-size:clamp(48px,6.8vw,86px);line-height:1.04;letter-spacing:-.065em;font-weight:500;margin:24px 0}h1 em,h2 em{font-family:Georgia,serif;font-weight:400;color:var(--accent)}.lead{color:#b0b8b5;max-width:600px;font-size:18px;line-height:1.7}.actions{display:flex;align-items:center;gap:30px;margin-top:36px}.button{background:var(--accent);color:#19221b;padding:13px 18px;font-size:13px;font-weight:700}.button span{margin-left:28px}.textlink{font-size:13px}.textlink span{margin-left:12px}.window{border:1px solid #454d49;background:#202426;box-shadow:0 30px 70px #0004}.windowbar{height:46px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px;font:10px monospace;letter-spacing:.08em;color:#aeb8b1}.windowdots{letter-spacing:5px;color:#64716b}.muted{color:#697571}.workbench{display:grid;grid-template-columns:23% 1fr;min-height:330px}.workbench aside{border-right:1px solid var(--line);padding:22px 0;font:12px monospace}.aside-label{padding:0 20px;color:#697571;margin-bottom:15px}.lower{margin-top:30px}.tree{padding:5px 20px;color:#aab5ae}.indent{padding-left:34px}.indent2{padding-left:48px}.selected{background:#34413a;color:#d6e7d2;padding-left:60px}.compare-head{padding:21px 26px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}.small-label{color:#87958e;display:block;margin-bottom:5px}.compare-head strong{font:15px monospace}.badge{font:10px monospace;color:var(--accent);border:1px solid #526c58;padding:6px 9px}.panes{display:grid;grid-template-columns:1fr 1fr}.panes>div+div{border-left:1px solid var(--line)}.pane-title{padding:14px 18px;background:#24282a;color:#aab5ae;display:flex;justify-content:space-between}.panes pre{font:12px/2 monospace;margin:19px 0;overflow:hidden;color:#c1cac3}.panes i{font-style:normal;color:#697571;margin:0 18px}.minus,.plus{display:block}.minus{background:#493a37;color:#e7b2a5}.plus{background:#34483a;color:#c4dfbd}.windowfoot{border-top:1px solid var(--line);padding:10px 18px;font:10px monospace;color:var(--accent)}.windowfoot span{float:right;color:#697571}.caption{color:#84918b;margin-top:14px}.caption span{color:var(--accent)}.section{padding:140px 0}.section-head{display:flex;justify-content:space-between;align-items:end;gap:30px}.section-head>p{max-width:310px;color:var(--muted)}h2{font-size:clamp(38px,4.4vw,58px);line-height:1.12;letter-spacing:-.055em;font-weight:500;margin-top:19px}.steps{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line);margin-top:64px}.steps article{padding:28px 32px 0 0}.steps article+article{border-left:1px solid var(--line);padding-left:32px}.step-number{font:12px monospace;color:var(--accent);display:flex;justify-content:space-between}.steps h3,.detail h3{font-size:19px;letter-spacing:-.02em;margin:44px 0 12px}.steps p,.detail p,.start p{color:var(--muted);font-size:15px}.detail{background:#202426;border-block:1px solid var(--line);padding:120px 0}.detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:80px}.detail-list article{border-top:1px solid var(--line);padding:24px 0 30px}.detail-list article>span{font:10px monospace;letter-spacing:.12em;color:var(--accent)}.detail-list h3{margin:12px 0 8px}.start{display:grid;grid-template-columns:1fr 1fr;gap:80px;align-items:center}.start p{max-width:440px;margin-top:24px}.code{border:1px solid var(--line);background:#202426}.code-head{padding:16px 20px;border-bottom:1px solid var(--line);color:#aeb8b1}.code-head span{float:right}.code pre{padding:22px 20px;margin:0;font:12px/2.2 monospace;overflow:auto}.code pre span{color:var(--accent)}.code p{border-top:1px solid var(--line);margin:0;padding:18px 20px;font-size:12px}.footer{border-top:1px solid var(--line);padding:35px 0;display:flex;align-items:center;justify-content:space-between}.footer>span{color:#697571}.footer>a:last-child{font-size:12px;color:#abb8af}@media(max-width:700px){.wrap{width:calc(100% - 36px)}.header{height:72px}nav{gap:14px;font-size:11px}nav a:last-child{display:none}.hero{padding:80px 0 55px}.lead{font-size:16px}.workbench{grid-template-columns:1fr}.workbench aside{display:none}.panes pre{font-size:10px}.panes i{margin:0 7px}.windowbar{font-size:9px}.section{padding:90px 0}.section-head{display:block}.section-head>p{margin-top:20px}.steps{grid-template-columns:1fr;margin-top:40px}.steps article,.steps article+article{padding:22px 0;border-left:0;border-bottom:1px solid var(--line)}.steps h3{margin:20px 0 8px}.detail{padding:85px 0}.detail-grid,.start{grid-template-columns:1fr;gap:45px}.footer>span{display:none}.footer{gap:12px}.footer>a:last-child{font-size:11px}}
++
++/* Packaged release downloads. The manifest advertises only available artifacts. */
++[hidden]{display:none!important}.download-area{margin-top:34px}.download-button{display:inline-flex;align-items:center;gap:34px;padding:18px 26px;border-radius:5px;background:var(--accent);color:#19221b;font-size:19px;font-weight:700;box-shadow:0 4px 28px #b9d2b420}.download-button:hover{background:#cbe2c5}.download-button span{font-size:25px}.download-area>p{color:var(--muted);font-size:13px;margin-top:12px}#downloads{display:flex;flex-wrap:wrap;gap:16px 30px;list-style:none;padding:0;margin:24px 0 0}#downloads a{font-size:14px;text-decoration:underline;text-underline-offset:4px}#downloads details{font-size:11px;color:var(--muted);margin-top:8px;max-width:280px}#downloads summary{cursor:pointer}#downloads small{display:block}@media(max-width:700px){.download-button{font-size:16px;padding:16px 20px;gap:20px}}
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # batik.sh
+ 
+-Static landing page for Batik. React is rendered to HTML at build time; no browser JavaScript or backend is required.
++Static landing page for Batik. React is rendered to HTML at build time. A small browser module detects the desktop platform and reads the release manifest; the source build instructions also work without JavaScript. No backend is required.
+ 
+ ```sh
+ npm ci
+@@ -19,3 +19,5 @@
+ Review and deploy the ConfigMap through the infrastructure repository's
+ Autoschematic workflow. The Caddy pod uses a ConfigMap volume; updates can
+ take a short time to appear.
++
++Release downloads use `public/releases.json`. Generate it from final packaged artifacts with `../batik/scripts/download-manifest.py`, then rebuild the site and regenerate the ConfigMap. The generator requires HTTPS release URLs and records SHA-256 hashes. Empty releases show the source instructions; unavailable platforms are never linked. Source copies of `public/download.mjs` and its tests live in `../batik/website/download.mjs` and `../batik/tests/download.test.mjs`.
+--- a/public/download.mjs
++++ b/public/download.mjs
+@@ -0,0 +1,77 @@
++const platforms = {
++  'macos-universal': 'macOS · Intel & Apple Silicon',
++  'linux-x86_64': 'Linux · x86_64 AppImage',
++  'windows-x86_64': 'Windows · x86_64 installer',
++};
++
++export function detectPlatform(nav) {
++  const platform = (nav.userAgentData?.platform || nav.platform || '').toLowerCase();
++  const ua = (nav.userAgent || '').toLowerCase();
++  if (/android|iphone|ipad|ipod/.test(ua) || (platform.includes('mac') && nav.maxTouchPoints > 1)) return null;
++  if (platform.includes('mac')) return 'macos-universal';
++  // UA platform hints alone cannot distinguish x86_64 from ARM Linux/Windows.
++  const architecture = nav.userAgentData?.architecture || '';
++  if (/arm|aarch/.test(architecture.toLowerCase()) || /aarch64|arm64|armv\d/.test(ua)) return null;
++  const x64 = architecture === 'x86' && nav.userAgentData?.bitness === '64' || /x86_64|x64|win64|amd64/.test(ua);
++  if (!x64) return null;
++  if (platform.includes('linux')) return 'linux-x86_64';
++  if (platform.includes('win')) return 'windows-x86_64';
++  return null;
++}
++
++export function validDownloads(manifest) {
++  if (!manifest || !Array.isArray(manifest.downloads)) return [];
++  return manifest.downloads.filter(item => {
++    if (!platforms[item.platform] || !/^[a-f0-9]{64}$/.test(item.sha256 || '')) return false;
++    try { return new URL(item.url).protocol === 'https:'; } catch { return false; }
++  });
++}
++
++async function init() {
++  const button = document.getElementById('download');
++  const status = document.getElementById('download-status');
++  try {
++    const response = await fetch('./releases.json', {cache: 'no-cache'});
++    if (!response.ok) throw new Error('Release information unavailable');
++    const manifest = await response.json();
++    const downloads = validDownloads(manifest);
++    let nav = navigator;
++    if (navigator.userAgentData?.getHighEntropyValues) {
++      try {
++        const hints = await navigator.userAgentData.getHighEntropyValues(['architecture','bitness']);
++        nav = {platform: navigator.platform, userAgent: navigator.userAgent, maxTouchPoints: navigator.maxTouchPoints,
++          userAgentData: {...hints, platform: navigator.userAgentData.platform}};
++      } catch { /* Low-entropy platform hints and explicit choices remain available. */ }
++    }
++    const platform = detectPlatform(nav);
++    const match = downloads.find(item => item.platform === platform);
++    for (const item of downloads) {
++      const row = document.createElement('li');
++      const link = document.createElement('a');
++      link.href = item.url;
++      link.textContent = platforms[item.platform];
++      const checksum = document.createElement('small');
++      const details = document.createElement('details');
++      const summary = document.createElement('summary');
++      summary.textContent = 'SHA-256';
++      checksum.textContent = item.sha256;
++      checksum.style.overflowWrap = 'anywhere';
++      details.append(summary,checksum);
++      row.append(link,details);
++      document.getElementById('downloads').append(row);
++    }
++    if (match) {
++      button.href = match.url;
++      button.firstChild.textContent = `Download for ${platform.startsWith('macos') ? 'macOS' : platform.startsWith('windows') ? 'Windows' : 'Linux'} `;
++      button.hidden = false;
++      status.textContent = platforms[platform];
++    } else {
++      status.textContent = downloads.length ? 'Choose your platform below.' : 'Packaged downloads will appear here when the first release is published.';
++    }
++    document.getElementById('release-detail').textContent = downloads.length && manifest.version ? `Batik ${manifest.version}` : '';
++  } catch {
++    status.textContent = 'Downloads are temporarily unavailable. Please try again later.';
++  }
++}
++
++if (typeof document !== 'undefined') init();
+--- a/public/releases.json
++++ b/public/releases.json
+@@ -0,0 +1,4 @@
++{
++  "version": null,
++  "downloads": []
++}

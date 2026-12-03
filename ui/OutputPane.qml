@@ -122,6 +122,7 @@ Rectangle {
         TerminalSurface {
             id: terminal
             visible: pane.terminalSelected
+            Layout.margins: 9
             sessionId: pane.terminalId
             fontFamily: Theme.mono
             Layout.fillWidth: true

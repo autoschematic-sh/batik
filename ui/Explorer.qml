@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
-import batik
 
 ColumnLayout {
     id: explorer
@@ -9,6 +8,9 @@ ColumnLayout {
     required property bool remote
     required property var prefixes
     required property string selectedPath
+    required property var filesystem
+    property var kinds: ({})
+    signal filesShown(var paths)
     property var addresses: []
     property var remoteDirs: ({})
     required property var actionsForRow
@@ -27,7 +29,7 @@ ColumnLayout {
             return remoteDirs[path] || []
         if (localDirs[path])
             return localDirs[path]
-        const r = JSON.parse(Backend.children(path))
+        const r = JSON.parse(filesystem.children(path))
         if (r.error) {
             problem(r.error)
             return []
@@ -44,7 +46,7 @@ ColumnLayout {
                 child = group.length === 1 && group[0].directory ? group[0].name : ""
             } else {
                 if (localOnly[path] === undefined)
-                    localOnly[path] = Backend.onlyFolder(path)
+                    localOnly[path] = filesystem.onlyFolder(path)
                 child = localOnly[path]
             }
             if (!child)
@@ -92,11 +94,6 @@ ColumnLayout {
         list.currentIndex = index
         const node = items.get(index)
         const actions = actionsForRow(node.path, node.directory)
-        if (node.directory)
-            actions.unshift({
-                label: node.opened ? "Collapse folder" : "Expand folder",
-                run: () => toggle(index)
-            })
         menuActions = actions
         if (menuActions.length)
             rowMenu.popup(parent, x, y)
@@ -105,13 +102,14 @@ ColumnLayout {
         id: menuMetrics
         font: rowMenu.font
     }
-    Menu {
+    WorkbenchMenu {
         id: rowMenu
         implicitWidth: Math.min((explorer.Window.window?.width ?? 640) - 32, explorer.menuActions.reduce((width, action) => Math.max(width, menuMetrics.advanceWidth(action.label) + 32), 180))
         Repeater {
             model: explorer.menuActions
             MenuItem {
                 required property var modelData
+                leftPadding: 14; rightPadding: 14; topPadding: 7; bottomPadding: 7
                 text: modelData.label
                 onTriggered: modelData.run()
             }
@@ -134,9 +132,21 @@ ColumnLayout {
         } else {
             collect("", 0, rows)
         }
-        items.clear()
-        for (const row of rows)
-            items.append(row)
+        if (!remote) filesShown(rows.filter(r => !r.directory).map(r => r.path))
+        // Keep unchanged delegates alive, including the row handling this click.
+        // A model reset destroys them and briefly blanks the whole tree.
+        for (let i = 0; i < rows.length; ++i) {
+            const row = rows[i]
+            if (i < items.count && items.get(i).path !== row.path) {
+                let existing = i + 1
+                while (existing < items.count && items.get(existing).path !== row.path) ++existing
+                if (existing < items.count) items.move(existing, i, 1)
+                else items.insert(i, row)
+            } else if (i === items.count) items.append(row)
+            for (const key of Object.keys(row))
+                if (items.get(i)[key] !== row[key]) items.setProperty(i, key, row[key])
+        }
+        if (items.count > rows.length) items.remove(rows.length, items.count - rows.length)
         list.currentIndex = rows.findIndex(e => e.path === selected)
     }
     function refreshFiles() {
@@ -256,6 +266,7 @@ ColumnLayout {
     }
     ListView {
         id: list
+        objectName: "fileTree"
         Layout.fillWidth: true
         Layout.fillHeight: true
         clip: true
@@ -304,6 +315,9 @@ ColumnLayout {
             required property bool directory
             required property bool opened
             required property int level
+            readonly property bool prefixFolder: !explorer.remote && directory && Object.prototype.hasOwnProperty.call(explorer.prefixes, path)
+            readonly property string kind: explorer.remote ? "Resource" : explorer.kinds[path] || ""
+            readonly property bool claimed: !!kind && kind !== "None"
             readonly property bool picked: path === explorer.selectedPath
             width: list.width
             height: 26
@@ -342,8 +356,8 @@ ColumnLayout {
                 Glyph {
                     Layout.preferredWidth: 15
                     Layout.preferredHeight: 15
-                    shape: row.directory ? "folder" : "file"
-                    ink: row.picked ? Theme.accent : Theme.muted
+                    shape: row.prefixFolder ? "prefix" : row.directory ? "folder" : row.kind === "Resource" ? "resource" : row.claimed ? "builder" : "file"
+                    ink: row.prefixFolder ? Theme.accent : row.claimed && !row.directory ? Theme.link : Theme.muted
                 }
                 Text {
                     text: row.name
@@ -354,13 +368,6 @@ ColumnLayout {
                     font.pixelSize: 12
                     Layout.fillWidth: true
                     elide: Text.ElideRight
-                }
-                Text {
-                    visible: !remote && row.directory && Object.prototype.hasOwnProperty.call(explorer.prefixes, row.path)
-                    text: "prefix"
-                    color: Theme.muted
-                    font.family: Theme.mono
-                    font.pixelSize: 10
                 }
             }
             ToolTip.visible: hovered && (name.length > 26 || explorer.remote)

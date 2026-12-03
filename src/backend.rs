@@ -1,36 +1,41 @@
 use std::{
-    io::{BufRead, BufReader},
+    collections::HashMap,
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use qtbridge::qobject;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::{editor, picker::Picker, project, remote::Request, terminal};
+use crate::{builder, editor, map, picker::Picker, project, remote::Request, terminal, worker};
 
 pub static WINDOW_READY: AtomicBool = AtomicBool::new(false);
 
-struct Pending {
-    _input: ChildStdin,
-    result: Receiver<Result<Value>>,
-    output: Arc<Mutex<String>>,
+struct MapScan {
+    cancel: Arc<AtomicBool>,
+    result: Receiver<String>,
+}
+
+impl Drop for MapScan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
 pub struct Backend {
     root: Option<PathBuf>,
-    pending: Option<Pending>,
+    worker: Option<worker::Client>,
+    map_scan: Option<MapScan>,
     picker: Option<Picker>,
-    editor: Option<editor::Session>,
+    viewers: HashMap<u32, terminal::Session>,
     terminal: Option<terminal::Session>,
 }
 
@@ -42,7 +47,7 @@ fn reply<T: Serialize>(result: Result<T>) -> String {
     .to_string()
 }
 
-fn append_line(buffer: &mut String, line: &str, limit: usize) {
+pub(crate) fn append_line(buffer: &mut String, line: &str, limit: usize) {
     buffer.push_str(line);
     buffer.push('\n');
     if buffer.len() > limit {
@@ -56,66 +61,14 @@ impl Backend {
         self.root.as_deref().context("Open a project first")
     }
 
-    fn start(&mut self, request: Request) -> Result<()> {
-        self.pending.take();
-        let root = self.root()?.to_owned();
-        let mut child = Command::new(std::env::current_exe()?)
-            .current_dir(&root)
-            .arg("--connector-request")
-            .arg(serde_json::to_string(&request)?)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Starting connector worker")?;
-        let input = child.stdin.take().context("Opening worker pipe")?;
-        let stderr = child.stderr.take().context("Opening worker output")?;
-        let output = Arc::new(Mutex::new(String::new()));
-        let stream = output.clone();
-        let stderr_reader = thread::spawn(move || {
-            let mut tail = String::new();
-            for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&bytes);
-                append_line(&mut stream.lock().unwrap(), &line, 128 * 1024);
-                append_line(&mut tail, &line, 4096);
-            }
-            tail
-        });
-        let (send, result) = channel();
-        thread::spawn(move || {
-            let result = (|| {
-                let out = child.wait_with_output()?;
-                let stderr = stderr_reader.join().unwrap_or_default();
-                if !out.status.success() {
-                    bail!(
-                        "Connector worker exited with {}.\n{}",
-                        out.status,
-                        stderr.trim()
-                    );
-                }
-                let mut data: Value =
-                    serde_json::from_slice(&out.stdout).context("Reading connector response")?;
-                if let (Some(path), Some(remote)) = (
-                    data["path"].as_str(),
-                    data["content"].as_str().map(str::to_owned),
-                ) {
-                    let local = project::local_copy(&root, Path::new(path))?;
-                    data["exists"] = json!(local.is_some());
-                    if let Some(local) = local {
-                        data["comparison"] = json!(crate::diff::compare(&local, &remote));
-                        data["local"] = json!(local);
-                    }
-                }
-                Ok(data)
-            })();
-            let _ = send.send(result);
-        });
-        self.pending = Some(Pending {
-            _input: input,
-            output,
-            result,
-        });
-        Ok(())
+    fn select_root(&mut self, root: Option<PathBuf>) {
+        if self.root != root {
+            self.worker.take();
+            self.map_scan.take();
+            self.terminal.take();
+            self.viewers.clear();
+            self.root = root;
+        }
     }
 }
 
@@ -127,51 +80,48 @@ impl Backend {
     }
 
     #[qslot]
-    fn editor_choices(&self) -> String {
-        json!(editor::choices()).to_string()
-    }
-
-    #[qslot]
-    fn validate_editor(&self, command: String) -> String {
-        reply(editor::Session::validate(&command))
-    }
-
-    #[qslot]
-    fn open_editor(&mut self, path: String, original: String, command: String) -> String {
+    fn set_theme(&self, terminal_palette: String, editor_palette: String) -> String {
         reply((|| {
-            let (session, opened) =
-                editor::Session::open(self.root()?, path.into(), original, &command)?;
-            self.editor = Some(session);
-            Ok(opened)
+            terminal::set_palette(serde_json::from_str(&terminal_palette)?)?;
+            let command = editor::set_theme(&editor_palette)?;
+            for viewer in self.viewers.values() {
+                viewer.write_input(format!("\x1b:\x15lua {command}\r").as_bytes());
+            }
+            Ok(())
         })())
     }
 
     #[qslot]
-    fn save_editor(&mut self) -> String {
+    fn open_viewer(&mut self, path: String, line: i32) -> String {
+        reply((|| {
+            let session = editor::open(self.root()?, Path::new(&path), line)?;
+            let id = session.id();
+            self.viewers.insert(id, session);
+            Ok(id)
+        })())
+    }
+
+    #[qslot]
+    fn close_viewer(&mut self, id: u32) {
+        self.viewers.remove(&id);
+    }
+
+    #[qslot]
+    fn close_project(&mut self) {
+        self.select_root(None);
+    }
+
+    #[qslot]
+    fn catalogue(&self) -> String {
+        json!(builder::CATALOGUE.keys().collect::<Vec<_>>()).to_string()
+    }
+
+    #[qslot]
+    fn configure(&self, action: String, prefix: String, name: String) -> String {
         reply(
-            self.editor
-                .as_mut()
-                .context("The editor has closed")
-                .and_then(editor::Session::save),
+            self.root()
+                .and_then(|root| builder::change(root, &action, &prefix, &name)),
         )
-    }
-
-    #[qslot]
-    fn poll_editor(&mut self) -> String {
-        let Some(editor) = &mut self.editor else {
-            return String::new();
-        };
-        let events = editor.poll();
-        if events.is_empty() {
-            String::new()
-        } else {
-            json!(events).to_string()
-        }
-    }
-
-    #[qslot]
-    fn close_editor(&mut self) {
-        self.editor.take();
     }
 
     #[qslot]
@@ -232,14 +182,23 @@ impl Backend {
     }
 
     #[qslot]
+    fn config_stamp(&self) -> String {
+        self.root()
+            .ok()
+            .and_then(|root| root.join(project::CONFIG).metadata().ok())
+            .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+            .unwrap_or_default()
+    }
+
+    #[qslot]
     fn open_project(&mut self, path: String) -> String {
         let result = project::open(Path::new(&path));
         if let Ok(project) = &result {
-            self.pending.take();
-            if self.root.as_ref() != Some(&project.root) {
-                self.terminal.take();
+            self.select_root(Some(project.root.clone()));
+            if project.config_error.is_some() {
+                self.worker.take();
+                self.map_scan.take();
             }
-            self.root = Some(project.root.clone());
         }
         reply(result)
     }
@@ -249,25 +208,8 @@ impl Backend {
         reply((|| {
             let connectors: Vec<String> = serde_json::from_str(&selected)?;
             let project = project::create(Path::new(&path), &prefix, &connectors)?;
-            if self.root.as_ref() != Some(&project.root) {
-                self.terminal.take();
-            }
-            self.root = Some(project.root.clone());
+            self.select_root(Some(project.root.clone()));
             Ok(project)
-        })())
-    }
-
-    #[qslot]
-    fn create_template(&self, prefix: String, address: String, content: String) -> String {
-        reply((|| {
-            let root = self.root()?;
-            anyhow::ensure!(
-                project::config(root)?.prefixes.contains_key(&prefix),
-                "Prefix is no longer configured"
-            );
-            let path = project::under_prefix(&prefix, Path::new(&address))?;
-            project::write_new(root, &path, &content)?;
-            Ok(path)
         })())
     }
 
@@ -296,6 +238,56 @@ impl Backend {
     }
 
     #[qslot]
+    fn scan_map(&mut self) -> String {
+        self.map_scan.take();
+        reply((|| {
+            let root = self.root()?.to_owned();
+            let (send, result) = channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
+            thread::Builder::new()
+                .name("resource-map".into())
+                .spawn(move || {
+                    let graph = map::scan(&root, &worker_cancel);
+                    if !worker_cancel.load(Ordering::Relaxed) {
+                        let _ = send.send(reply(graph));
+                    }
+                })?;
+            self.map_scan = Some(MapScan { cancel, result });
+            Ok(())
+        })())
+    }
+
+    #[qslot]
+    fn poll_map(&mut self) -> String {
+        let Some(scan) = &self.map_scan else {
+            return String::new();
+        };
+        let response = match scan.result.try_recv() {
+            Ok(response) => response,
+            Err(TryRecvError::Empty) => return String::new(),
+            Err(TryRecvError::Disconnected) => {
+                reply::<()>(Err(anyhow::anyhow!("The resource scan stopped")))
+            }
+        };
+        self.map_scan.take();
+        response
+    }
+
+    #[qslot]
+    fn cancel_map(&mut self) {
+        self.map_scan.take();
+    }
+
+    #[qslot]
+    fn map_source(&self, path: String, stamp: String) -> String {
+        reply((|| {
+            let content = project::read(self.root()?, Path::new(&path))?;
+            Ok(json!({ "current": map::stamp(&content)? == stamp, "content": content }))
+        })())
+    }
+
+    #[qslot]
     fn import_file(
         &self,
         prefix: String,
@@ -319,53 +311,33 @@ impl Backend {
     }
 
     #[qslot]
-    fn request(
-        &mut self,
-        operation: String,
-        prefix: String,
-        connector: String,
-        address: String,
-    ) -> String {
-        reply(self.start(Request {
-            operation,
-            prefix,
-            connector,
-            address: address.into(),
-        }))
+    fn request(&mut self, payload: String) -> String {
+        reply((|| {
+            let request: Request = serde_json::from_str(&payload)?;
+            if self.worker.is_none() {
+                self.worker = Some(worker::Client::new(self.root()?)?);
+            }
+            self.worker.as_mut().unwrap().request(request)
+        })())
     }
 
     #[qslot]
     fn poll(&mut self) -> String {
-        let Some(job) = &self.pending else {
+        let Some(worker) = &self.worker else {
             return String::new();
         };
-        let result = match job.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => {
-                let chunk = std::mem::take(&mut *job.output.lock().unwrap());
-                return if chunk.is_empty() {
-                    String::new()
-                } else {
-                    json!({ "output": chunk }).to_string()
-                };
-            }
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("The connector worker stopped")),
-        };
-        let chunk = std::mem::take(&mut *job.output.lock().unwrap());
-        self.pending.take();
-        match result {
-            Ok(data) => json!({"output": chunk, "data": data}),
-            Err(err) => json!({"output": chunk, "error": format!("{err:#}")}),
+        let (events, stopped) = worker.poll();
+        if stopped {
+            self.worker.take();
         }
-        .to_string()
+        events
     }
 
     #[qslot]
-    fn cancel(&mut self) -> String {
-        self.pending
-            .take()
-            .map(|job| std::mem::take(&mut *job.output.lock().unwrap()))
-            .unwrap_or_default()
+    fn cancel(&self, id: u32) {
+        if let Some(worker) = &self.worker {
+            worker.cancel(id.into());
+        }
     }
 }
 

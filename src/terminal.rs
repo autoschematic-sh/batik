@@ -109,18 +109,26 @@ pub struct Session {
 
 impl Session {
     pub fn start(root: &Path, program: Option<(String, Vec<String>)>) -> Result<Self> {
-        let env = [
+        let mut env: HashMap<String, String> = [
             ("TERM".into(), "xterm-256color".into()),
             ("COLORTERM".into(), "truecolor".into()),
             ("TERM_PROGRAM".into(), "Batik".into()),
         ]
         .into_iter()
         .collect();
+        if program.as_ref().is_some_and(|(name, _)| name == "nvim") {
+            env.insert(
+                "NVIM_LOG_FILE".into(),
+                if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
+            );
+        }
         let options = Options {
             shell: program.map(|(program, args)| Shell::new(program, args)),
             working_directory: Some(root.to_owned()),
             drain_on_exit: true,
             env,
+            #[cfg(windows)]
+            escape_args: true,
         };
         let pty = tty::new(&options, INITIAL_SIZE, 0).context("Starting terminal process")?;
         let events = Arc::new(Events {
@@ -155,6 +163,7 @@ impl Session {
         self.id
     }
 
+    #[cfg(test)]
     pub fn exit_status(&self) -> Option<i32> {
         self.terminal
             .events
@@ -190,21 +199,60 @@ const ANSI: [u32; 16] = [
     0xf49992, 0xb9d2b4, 0xf0d0a2, 0xaac7f2, 0xddb5ef, 0xa3ded8, 0xf1f3ee,
 ];
 
+static PALETTE: LazyLock<Mutex<[u32; 20]>> = LazyLock::new(|| {
+    let mut colors = [0; 20];
+    colors[..16].copy_from_slice(&ANSI);
+    colors[16..].copy_from_slice(&[0xe2e5df, 0x191c1e, 0xb9d2b4, 0x34413a]);
+    Mutex::new(colors)
+});
+
+#[derive(serde::Deserialize)]
+pub struct Palette {
+    background: String,
+    foreground: String,
+    cursor: String,
+    selected: String,
+    ansi: [String; 16],
+}
+
+pub fn set_palette(palette: Palette) -> Result<()> {
+    let mut colors = [0; 20];
+    for (slot, value) in colors.iter_mut().zip(palette.ansi.iter().chain([
+        &palette.foreground,
+        &palette.background,
+        &palette.cursor,
+        &palette.selected,
+    ])) {
+        anyhow::ensure!(
+            value.len() == 7 && value.starts_with('#'),
+            "Invalid theme color"
+        );
+        *slot = u32::from_str_radix(&value[1..], 16)?;
+    }
+    *PALETTE.lock().unwrap() = colors;
+    for terminal in SESSIONS.lock().unwrap().values().filter_map(Weak::upgrade) {
+        terminal.term.lock().set_options(Config::default());
+        terminal.events.wake();
+    }
+    Ok(())
+}
+
 fn default_color(index: usize) -> Rgb {
+    let palette = *PALETTE.lock().unwrap();
     let value = match index {
-        0..16 => ANSI[index],
+        0..16 => palette[index],
         16..232 => {
             let n = index - 16;
             let channel = |n| if n == 0 { 0 } else { 55 + n * 40 };
             (channel(n / 36) << 16 | channel(n / 6 % 6) << 8 | channel(n % 6)) as u32
         }
         232..256 => ((index - 232) as u32 * 10 + 8) * 0x010101,
-        256 => 0xe2e5df,
-        258 => 0xb9d2b4,
+        256 => palette[16],
+        258 => palette[18],
         259..267 => dim(pack(default_color(index - 259))) & 0xffffff,
-        267 => 0xf1f3ee,
-        268 => 0x8c948e,
-        _ => 0x191c1e,
+        267 => palette[15],
+        268 => dim(0xff000000 | palette[16]) & 0xffffff,
+        _ => palette[17],
     };
     Rgb {
         r: (value >> 16) as u8,
@@ -454,7 +502,7 @@ unsafe extern "C" fn batik_terminal_frame(view: &View, output: *mut Frame) -> bo
             .selection
             .is_some_and(|selection| selection.contains(indexed.point))
         {
-            cell_background = 0xff3d5350;
+            cell_background = 0xff000000 | PALETTE.lock().unwrap()[19];
         }
         let hidden = flags
             .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
@@ -510,7 +558,6 @@ pub fn register_item() {
     unsafe { batik_register_terminal_item() };
 }
 
-#[cfg(test)]
 impl Session {
     pub fn write_input(&self, bytes: &[u8]) {
         self.terminal.events.write(bytes.to_vec());

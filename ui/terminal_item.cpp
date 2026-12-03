@@ -604,6 +604,12 @@ protected:
             }
             return scene;
         }
+        // A tab switch can replace the PTY while this item stays visible.
+        // Give the new session its own scene and inherited item transform.
+        if (scene && scene->session != m_session) {
+            delete scene;
+            scene = nullptr;
+        }
         if (!scene)
             scene = new Scene(window());
         const auto &previous = scene->frame;
