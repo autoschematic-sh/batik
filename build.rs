@@ -23,6 +23,9 @@ fn main() {
     assert!(status.success(), "Generate TerminalSurface meta-object");
 
     let mut build = cc::Build::new();
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.flag("/Zc:__cplusplus");
+    }
     build
         .cpp(true)
         .std("c++17")
