@@ -46,6 +46,8 @@ ApplicationWindow {
     property bool outputVisible: false
     property string note: ""
     property string configStamp: ""
+    property int diagnosticRevision: 0
+    property bool configDirty: false
     property var targets: []
     property int targetIndex: 0
     readonly property var target: targets[targetIndex] || null
@@ -80,11 +82,22 @@ ApplicationWindow {
         errorDialog.open()
     }
     function report(message) {
-        output.append(message + "\n")
-        output.terminalSelected = false
+        output.appendError(message)
+        output.current = "Errors"
         outputVisible = true
         note = message.split("\n")[0]
     }
+    function canLeaveProject() {
+        const r = JSON.parse(Backend.checkEditor())
+        if (r.error) report(r.error)
+        return !r.error
+    }
+    function saveConfig() {
+        const r = JSON.parse(Backend.saveViewer())
+        if (r.error) report(r.error)
+        else if (Backend.configStamp() !== configStamp) reloadProject()
+    }
+    onClosing: close => { close.accepted = canLeaveProject() }
     function request(payload, completed) {
         const r = JSON.parse(Backend.request(JSON.stringify(payload)))
         if (r.error) { report(r.error); return 0 }
@@ -124,12 +137,27 @@ ApplicationWindow {
         classifyJob = request({operation:"classify",paths:batch}, r => {
             classifyJob = 0
             if (r.data) kinds = Object.assign({},kinds,r.data)
-            if (r.error) output.append(r.error + "\n")
+            if (r.error) output.appendError(r.error)
             if (classifyPaths.length) classifyTimer.restart()
         })
     }
     Timer { id: classifyTimer; interval: 40; onTriggered: win.classifyNext() }
     Timer { running: !!win.project; interval: 75; repeat: true; onTriggered: win.poll() }
+    Timer { running: !!win.project; interval: 250; repeat: true; onTriggered: win.pollEditor() }
+    function pollEditor() {
+        const state = Backend.editorState(diagnosticRevision)
+        if (!state) return
+        const r = JSON.parse(state)
+        if (r.exitedSession) { editorExited(r.exitedSession); return }
+        if (!r.data) return
+        configDirty = r.data.dirty
+        diagnosticRevision = r.data.revision
+        if (r.data.diagnostics) output.setDiagnostics(r.data.diagnostics)
+        if (view === "Local" && activeTab?.session && r.data.active_path && filePath !== r.data.active_path) {
+            const tab = findTab(tabKey("Local",r.data.active_path))
+            if (tab >= 0) activate(tab,true)
+        }
+    }
     function getStatus() {
         if (!statusJob && project && !project.configError) statusJob = request({operation:"top"}, r => {
             statusJob = 0
@@ -147,9 +175,9 @@ ApplicationWindow {
     }
     function install() {
         if (installJob) return
-        output.terminalSelected = false
+        output.current = "Output"
         outputVisible = true
-        output.append("› autoschematic install\n")
+        output.append("› autoschematic install\n", true)
         installJob = request({operation:"install"}, r => {
             installJob = 0
             if (r.error) report(r.error)
@@ -166,8 +194,10 @@ ApplicationWindow {
     }
     function clearWorkspace(closeBackend = true) {
         classifyTimer.stop()
-        for (let i=0; i<tabs.count; ++i) if (tabs.get(i).session) Backend.closeViewer(tabs.get(i).session)
         selected = -1
+        Backend.resetEditor()
+        diagnosticRevision = 0
+        configDirty = false
         tabs.clear()
         mapView.reset()
         mapNav.reset()
@@ -178,16 +208,27 @@ ApplicationWindow {
         inspecting = listing = scanJob = installJob = statusJob = classifyJob = 0
         listings = new Map()
         kinds = ({}); installations = ({}); processes = ({})
-        output.resetTerminal()
-        output.transcript = ""
+        output.reset()
         outputVisible = false
         note = ""
         project = null
         if (closeBackend) Backend.closeProject()
     }
     function applyConfig(data) {
+        const stamp = Backend.configStamp()
+        const changed = project?.root === data.root && configStamp !== stamp
         project = data
-        configStamp = Backend.configStamp()
+        configStamp = stamp
+        if (changed) {
+            refreshLocal("autoschematic.ron")
+            const r = JSON.parse(Backend.reloadEditorConfig())
+            if (r.error) report(r.error)
+        }
+        if (data.configError && data.configError !== output.configError) {
+            output.current = "Errors"
+            outputVisible = true
+        }
+        output.setConfigError(data.configError || "")
         if (data.configError) {
             callbacks.clear()
             inspecting = listing = scanJob = installJob = statusJob = classifyJob = 0
@@ -209,6 +250,7 @@ ApplicationWindow {
         if (view === "Connectors") checkInstallations()
     }
     function openProject(path, create) {
+        if (!canLeaveProject()) return
         const r = JSON.parse(create ? Backend.createProject(path,setup.prefix,JSON.stringify(setup.selection)) : Backend.openProject(path))
         if (r.error) { error(r.error); return }
         for (const id of callbacks.keys()) Backend.cancel(id)
@@ -220,17 +262,11 @@ ApplicationWindow {
         explorer.localExpanded = new Set()
         explorer.resetTree()
         openFile("autoschematic.ron")
-        if (project.configError) report(project.configError)
     }
     Timer {
         running: !!win.project; repeat: true; interval: 1200
         onTriggered: {
-            const stamp = Backend.configStamp()
-            if (stamp !== win.configStamp) {
-                win.configStamp = stamp
-                win.reloadProject()
-                win.refreshLocal("autoschematic.ron")
-            }
+            if (Backend.configStamp() !== win.configStamp) win.reloadProject()
         }
     }
     function reloadProject() {
@@ -239,8 +275,7 @@ ApplicationWindow {
         applyConfig(r.data)
         explorer.refreshFiles()
         if (project.configError) {
-            openFile("autoschematic.ron")
-            report(project.configError)
+            if (findTab(tabKey("Local","autoschematic.ron")) < 0) openFile("autoschematic.ron")
             return
         }
         if (panel === "Running connectors") getStatus()
@@ -251,7 +286,6 @@ ApplicationWindow {
         if (r.error) { error(r.error); return }
         applyConfig(r.data)
         explorer.refreshFiles()
-        refreshLocal("autoschematic.ron")
         note = "Updated autoschematic.ron"
     }
     function choosePanel(name) {
@@ -271,29 +305,39 @@ ApplicationWindow {
         for (let i=0; i<tabs.count; ++i) if (tabs.get(i).key === key) return i
         return -1
     }
-    function activate(i) {
+    function activate(i, editorReady = false) {
         if (i < 0 || i >= tabs.count) {selected = -1; snapshot = null; return}
-        selected = i
         const t = tabs.get(i)
+        if (!editorReady && t.view === "Local" && t.session) {
+            const r = JSON.parse(Backend.openViewer(t.path,0))
+            if (r.error) { report(r.error); return }
+        }
+        selected = i
         snapshot = snapshots.get(t.key) || null
         fallbackText = snapshot?.fallback || ""
         document.clearLocation()
         if (t.view === "Local" && t.session) Qt.callLater(() => surface.focusTerminal())
     }
-    function addTab(view,path,session,data,prefix = "",connector = "") {
+    function addTab(view,path,session,data,prefix = "",connector = "",editable = false) {
         const key = tabKey(view,path,prefix,connector)
         let i = findTab(key)
         if (data) snapshots.set(key,data)
         if (i < 0) {
             i = tabs.count
-            tabs.append({key,view,path,session,pinned:false})
+            tabs.append({key,view,path,session,pinned:false,editable})
+        } else if (view === "Local") {
+            tabs.setProperty(i,"session",session)
+            tabs.setProperty(i,"editable",editable)
         }
-        activate(i)
+        activate(i,true)
     }
     function closeTab(i) {
         if (i < 0 || i >= tabs.count) return
         const t = tabs.get(i)
-        if (t.session) Backend.closeViewer(t.session)
+        if (t.session) {
+            const r = JSON.parse(Backend.closeViewer(t.path))
+            if (r.error) { report(r.error); return }
+        }
         const next = i < selected ? selected-1 : i === selected ? Math.min(i,tabs.count-2) : selected
         snapshots.delete(t.key)
         tabs.remove(i)
@@ -317,24 +361,46 @@ ApplicationWindow {
         let data = null
         if (r.error) {
             const read = JSON.parse(Backend.readFile(path))
-            if (read.error) { if (project?.configError) report(read.error); else error(read.error); return }
+            if (i >= 0 && tabs.get(i).session) { report(r.error); return }
+            if (read.error) {
+                if (path === "autoschematic.ron") report(read.error)
+                else error(read.error)
+                return
+            }
             data = {fallback:read.data}
             note = r.error
         }
-        if (i >= 0) {
-            const old = tabs.get(i).session
-            tabs.setProperty(i,"session",r.data || 0)
-            if (old) Backend.closeViewer(old)
-        }
-        addTab("Local",path,r.data || 0,data)
+        addTab("Local",path,r.data?.session || 0,data,"","",r.data?.editable || false)
         if (line && !r.data) document.goToLine(line)
     }
     function refreshLocal(path) {
         const i = findTab(tabKey("Local",path))
         if (i < 0) return
-        const key = activeTab?.key
-        openFile(path,1)
-        if (key) activate(findTab(key))
+        if (tabs.get(i).session) {
+            const r = JSON.parse(Backend.refreshViewer(path))
+            if (r.error) report(r.error)
+        } else {
+            const r = JSON.parse(Backend.readFile(path))
+            if (r.error) { report(r.error); return }
+            snapshots.set(tabs.get(i).key,{fallback:r.data})
+            if (i === selected) fallbackText = r.data
+        }
+    }
+    function editorExited(id) {
+        Backend.resetEditor()
+        diagnosticRevision = 0
+        configDirty = false
+        output.setDiagnostics([])
+        for (let i = 0; i < tabs.count; ++i) {
+            const t = tabs.get(i)
+            if (t.session !== id) continue
+            const r = JSON.parse(Backend.readFile(t.path))
+            snapshots.set(t.key,{fallback:r.data || ""})
+            if (i === selected) fallbackText = r.data || ""
+            tabs.setProperty(i,"session",0)
+            tabs.setProperty(i,"editable",false)
+        }
+        note = "Neovim exited · read-only preview"
     }
     function manageConnectors(prefix = "") {
         addTab("Connectors","",0,null)
@@ -395,9 +461,9 @@ ApplicationWindow {
     }
     function scanFolder(path) {
         if (scanJob) return
-        output.terminalSelected = false
+        output.current = "Output"
         outputVisible = true
-        output.append("› Import with overwrite · " + (path || ".") + "\n")
+        output.append("› Import with overwrite · " + (path || ".") + "\n", true)
         note = "Scanning infrastructure…"
         scanJob = request({operation:"scan",address:path}, r => {
             scanJob = 0
@@ -463,7 +529,8 @@ ApplicationWindow {
                 }
             }
             MenuSeparator {}
-            Action { text: "Close project"; enabled: !!win.project; onTriggered: win.clearWorkspace() }
+            Action { text: "Save configuration"; shortcut: StandardKey.Save; enabled: !!win.activeTab?.editable; onTriggered: win.saveConfig() }
+            Action { text: "Close project"; enabled: !!win.project; onTriggered: { if (win.canLeaveProject()) win.clearWorkspace() } }
             Action { text: "Quit"; shortcut: StandardKey.Quit; onTriggered: win.close() }
         }
         WorkbenchMenu {
@@ -472,6 +539,7 @@ ApplicationWindow {
             Action { text: "Agent sidebar"; checkable: true; checked: settings.showAgent; onTriggered: settings.showAgent = !settings.showAgent }
             Action { text: "Resource map"; shortcut: "Ctrl+Shift+M"; onTriggered: win.choosePanel("Resource map") }
             Action { text: "Manage Connectors"; onTriggered: win.manageConnectors() }
+            Action { text: "Errors"; onTriggered: {win.outputVisible = true; output.current = "Errors"} }
             Action { text: "Project terminal"; shortcut: "Ctrl+Shift+T"; onTriggered: {win.outputVisible = true; output.showTerminal()} }
             Action { text: "Refresh"; shortcut: "F5"; onTriggered: win.refresh() }
         }
@@ -487,9 +555,9 @@ ApplicationWindow {
             }
         }
     }
-    Shortcut { sequence: StandardKey.Close; enabled: !!win.activeTab && !win.activeTab.pinned; onActivated: win.closeTab(win.selected) }
+    Shortcut { sequences: [StandardKey.Close]; enabled: !!win.activeTab && !win.activeTab.pinned; onActivated: win.closeTab(win.selected) }
     Shortcut { sequence: "Ctrl+Tab"; enabled: tabs.count > 1; onActivated: win.activate((win.selected+1)%tabs.count) }
-    Shortcut { sequence: StandardKey.Find; enabled: document.visible; onActivated: document.findInFile() }
+    Shortcut { sequences: [StandardKey.Find]; enabled: document.visible; onActivated: document.findInFile() }
     ProjectSetup { id: setup; catalogue: JSON.parse(Backend.starters()); onAccepted: win.pick(true) }
     FolderDialog { id: picker; title: win.creating ? "Choose an empty folder for the new project" : "Open Autoschematic project"; onAccepted: win.openProject(Backend.folderPath(selectedFolder.toString()),win.creating) }
     Timer {
@@ -625,15 +693,11 @@ ApplicationWindow {
                             TerminalEditor {
                                 id: surface; anchors.fill: parent
                                 sessionId: win.view === "Local" ? win.activeTab?.session || 0 : 0
+                                editable: !!win.activeTab?.editable
                                 onExited: id => {
-                                    if (win.activeTab?.session !== id) return
-                                    const r = JSON.parse(Backend.readFile(win.filePath))
-                                    win.fallbackText = r.data || ""
-                                    win.snapshots.set(win.activeTab.key,{fallback:win.fallbackText})
-                                    tabs.setProperty(win.selected,"session",0)
-                                    Backend.closeViewer(id)
-                                    win.note = r.error || "Neovim exited · read-only preview"
+                                    if (win.activeTab?.session === id) win.editorExited(id)
                                 }
+                                onSaveRequested: win.saveConfig()
                             }
                             Document {
                                 id: document; anchors.fill: parent
@@ -694,8 +758,19 @@ ApplicationWindow {
                     win.cancel(win.scanJob); win.cancel(win.inspecting); win.cancel(win.listing)
                     win.scanJob = win.inspecting = win.listing = 0; win.note = win.listMessage = "Cancelled"; explorer.refreshFiles()
                 } }
-                Label { visible: win.view === "Local"; text: "Read-only"; color: Theme.muted; font.pixelSize: 11 }
-                Tool { text: win.outputVisible ? "Hide output" : "Show output"; implicitHeight: 24; onClicked: win.outputVisible = !win.outputVisible }
+                Glyph {
+                    id: editorLock
+                    visible: win.view === "Local"
+                    shape: win.activeTab?.editable ? "unlock" : "lock"
+                    ink: win.configDirty && win.activeTab?.editable ? Theme.warning : Theme.muted
+                    Layout.preferredWidth: 14
+                    Layout.preferredHeight: 14
+                    Accessible.name: win.activeTab?.editable ? win.configDirty ? "Unsaved configuration" : "Editable" : "Read-only"
+                    HoverHandler { id: lockHover }
+                    ToolTip.visible: lockHover.hovered
+                    ToolTip.text: editorLock.Accessible.name
+                }
+                Tool { text: win.outputVisible ? "Hide panel" : "Show " + output.current.toLowerCase(); implicitHeight: 24; onClicked: win.outputVisible = !win.outputVisible }
             }
         }
     }

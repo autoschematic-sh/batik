@@ -1,4 +1,4 @@
-name: Desktop builds
+name: Desktop release builds
 
 on:
   workflow_dispatch:
@@ -6,65 +6,157 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: batik-release-builds-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
-    name: ${{ matrix.target }}
+  packages:
+    name: ${{ matrix.platform }}
+    timeout-minutes: 55
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
+            platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
             qt-host: linux
             qt-arch: linux_gcc_64
-          - runner: getmac
-            target: x86_64-apple-darwin
+          - runner: macos-15
+            platform: macos-universal
+            target: aarch64-apple-darwin,x86_64-apple-darwin
             qt-host: mac
             qt-arch: clang_64
-          - runner: getmac
-            target: aarch64-apple-darwin
-            qt-host: mac
-            qt-arch: clang_64
-        # Native Windows remains blocked by autoschematic-core's Unix sockets.
-        # packaging/windows.iss is ready for when the upstream transport is portable.
+          - runner: windows-2022
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+    defaults:
+      run:
+        shell: bash
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      QT_VERSION: "6.10.1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Linux prerequisites
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "32.x"
+          repo-token: ${{ github.token }}
+      - name: Linux requirements
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build protobuf-compiler libssl-dev libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 libegl1 neovim
-      - name: macOS prerequisites
-        if: runner.os == 'macOS'
-        run: brew list protobuf >/dev/null 2>&1 || brew install protobuf
+          sudo apt-get install -y build-essential cmake ninja-build libssl-dev libgl1-mesa-dev libegl1 libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 desktop-file-utils
+          tools="$RUNNER_TEMP/batik-tools"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage -o "$tools/linuxdeploy"
+          curl -fsSL --retry 3 https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage -o "$tools/linuxdeploy-plugin-qt"
+          (
+            cd "$tools"
+            printf '%s\n' \
+              'c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy' \
+              '15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724  linuxdeploy-plugin-qt' | sha256sum -c -
+          )
+          chmod +x "$tools/linuxdeploy" "$tools/linuxdeploy-plugin-qt"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Locate Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $path = "${env:ProgramFiles(x86)}\Inno Setup 6"
+          if (-not (Test-Path "$path\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path "$path\ISCC.exe")) { throw "Inno Setup compiler unavailable" }
+          $path >> $env:GITHUB_PATH
       - uses: jurplel/install-qt-action@v4
         with:
-          version: "6.10.1"
+          version: ${{ env.QT_VERSION }}
           host: ${{ matrix.qt-host }}
           arch: ${{ matrix.qt-arch }}
           cache: true
-      - name: Test native Linux build
-        if: runner.os == 'Linux'
-        env:
-          QT_QPA_PLATFORM: offscreen
-          QT_QUICK_BACKEND: software
+      - name: Build Batik
         run: |
-          cargo test --locked
-          qmltestrunner -input tests/ui
-          python3 -m unittest discover -s scripts/tests
-          node --test tests/download.test.mjs
-      - name: Build optimized binary
-        run: cargo build --release --locked --target '${{ matrix.target }}'
+          IFS=, read -ra targets <<< '${{ matrix.target }}'
+          target_args=()
+          for target in "${targets[@]}"; do target_args+=(--target "$target"); done
+          cargo build --locked --release "${target_args[@]}"
+          python - <<'PY' >> "$GITHUB_ENV"
+          import tomllib
+          with open("Cargo.toml", "rb") as source:
+              print(f"BATIK_VERSION={tomllib.load(source)['package']['version']}")
+          PY
+      - name: Fetch runtime archives
+        run: |
+          IFS=, read -ra targets <<< '${{ matrix.target }}'
+          for target in "${targets[@]}"; do
+            python scripts/fetch-runtime.py --target "$target" --with-neovim --output "dist/runtime/$target"
+          done
+          bash scripts/release-notices.sh "dist/runtime/${targets[0]}" dist/notices
+      - name: Package Linux and Windows
+        if: runner.os != 'macOS'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          target='${{ matrix.target }}'
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          runtime="dist/runtime/$target"
+          python scripts/package-release.py --platform '${{ matrix.platform }}' --version "$BATIK_VERSION" \
+            --binary "target/$target/release/batik$suffix" --autoschematic "$runtime/autoschematic$suffix" \
+            --lsp "$runtime/autoschematic-lsp$suffix" --neovim "$runtime/neovim" \
+            --licenses dist/notices --output dist/package
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dist/package/Batik-linux-x86_64.AppImage --help
+            QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 6s dist/package/Batik-linux-x86_64.AppImage || test "$?" -eq 124
+          else
+            dist/package/Batik/bin/batik.exe --help
+          fi
+      - name: Assemble universal macOS binaries
+        if: runner.os == 'macOS'
+        run: |
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cp "target/$target/release/batik" "dist/runtime/$target/batik"
+          done
+          bash scripts/universal-macos.sh dist/runtime/x86_64-apple-darwin dist/runtime/aarch64-apple-darwin dist/universal
+          python scripts/universal-neovim.py dist/runtime/x86_64-apple-darwin/neovim \
+            dist/runtime/aarch64-apple-darwin/neovim dist/universal/neovim
+      - name: Sign, notarize and package macOS
+        if: runner.os == 'macOS'
+        env:
+          BATIK_APPLE_CERTIFICATE: ${{ secrets.BATIK_APPLE_CERTIFICATE }}
+          BATIK_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.BATIK_APPLE_CERTIFICATE_PASSWORD }}
+          BATIK_APPLE_API_KEY: ${{ secrets.BATIK_APPLE_API_KEY }}
+          BATIK_APPLE_API_KEY_ID: ${{ secrets.BATIK_APPLE_API_KEY_ID }}
+          BATIK_APPLE_API_ISSUER: ${{ secrets.BATIK_APPLE_API_ISSUER }}
+        run: |
+          bash scripts/package-macos-ci.sh --platform macos-universal --version "$BATIK_VERSION" \
+            --binary dist/universal/batik --autoschematic dist/universal/autoschematic \
+            --lsp dist/universal/autoschematic-lsp --neovim dist/universal/neovim \
+            --licenses dist/notices --output dist/package
+          dist/package/Batik.app/Contents/MacOS/batik --help
+          dist/package/Batik.app/Contents/MacOS/nvim/bin/nvim --version | head -n 3
       - uses: actions/upload-artifact@v4
         with:
-          name: batik-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/batik
+          name: batik-${{ matrix.platform }}
+          path: |
+            dist/package/Batik-*.AppImage
+            dist/package/Batik-*.dmg
+            dist/package/Batik-*.exe
+            dist/package/Batik-*.sha256
           if-no-files-found: error
-          # These are build inputs. End-user downloads come from package-release.py.
+          compression-level: 0
           retention-days: 7

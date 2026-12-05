@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -35,8 +34,11 @@ pub struct Backend {
     worker: Option<worker::Client>,
     map_scan: Option<MapScan>,
     picker: Option<Picker>,
-    viewers: HashMap<u32, terminal::Session>,
+    editor: Option<editor::Editor>,
+    editor_theme: Option<serde_json::Value>,
     terminal: Option<terminal::Session>,
+    output: terminal::Transcript,
+    errors: terminal::Transcript,
 }
 
 fn reply<T: Serialize>(result: Result<T>) -> String {
@@ -66,7 +68,7 @@ impl Backend {
             self.worker.take();
             self.map_scan.take();
             self.terminal.take();
-            self.viewers.clear();
+            self.editor.take();
             self.root = root;
         }
     }
@@ -80,13 +82,14 @@ impl Backend {
     }
 
     #[qslot]
-    fn set_theme(&self, terminal_palette: String, editor_palette: String) -> String {
+    fn set_theme(&mut self, terminal_palette: String, editor_palette: String) -> String {
         reply((|| {
             terminal::set_palette(serde_json::from_str(&terminal_palette)?)?;
-            let command = editor::set_theme(&editor_palette)?;
-            for viewer in self.viewers.values() {
-                viewer.write_input(format!("\x1b:\x15lua {command}\r").as_bytes());
+            let palette = editor::parse_theme(&editor_palette)?;
+            if let Some(editor) = &self.editor {
+                editor.theme(&palette)?;
             }
+            self.editor_theme = Some(palette);
             Ok(())
         })())
     }
@@ -94,16 +97,74 @@ impl Backend {
     #[qslot]
     fn open_viewer(&mut self, path: String, line: i32) -> String {
         reply((|| {
-            let session = editor::open(self.root()?, Path::new(&path), line)?;
-            let id = session.id();
-            self.viewers.insert(id, session);
-            Ok(id)
+            let root = self.root()?.to_owned();
+            if self.editor.is_none() {
+                let editor = editor::Editor::start(&root)?;
+                if let Some(palette) = &self.editor_theme {
+                    editor.theme(palette)?;
+                }
+                self.editor = Some(editor);
+            }
+            self.editor
+                .as_mut()
+                .unwrap()
+                .open(&root, Path::new(&path), line)
         })())
     }
 
     #[qslot]
-    fn close_viewer(&mut self, id: u32) {
-        self.viewers.remove(&id);
+    fn close_viewer(&mut self, path: String) -> String {
+        reply(
+            self.editor
+                .as_mut()
+                .map_or(Ok(()), |editor| editor.close(&path)),
+        )
+    }
+
+    #[qslot]
+    fn refresh_viewer(&self, path: String) -> String {
+        reply(
+            self.editor
+                .as_ref()
+                .map_or(Ok(()), |editor| editor.refresh(&path)),
+        )
+    }
+
+    #[qslot]
+    fn reload_editor_config(&self) -> String {
+        reply(
+            self.editor
+                .as_ref()
+                .map_or(Ok(()), editor::Editor::reload_config),
+        )
+    }
+
+    #[qslot]
+    fn editor_state(&mut self, revision: u32) -> String {
+        match &mut self.editor {
+            Some(editor) if editor.exited() => json!({ "exitedSession": editor.id() }).to_string(),
+            Some(editor) => reply(editor.poll_state(revision)),
+            None => String::new(),
+        }
+    }
+
+    #[qslot]
+    fn save_viewer(&self) -> String {
+        reply(self.editor.as_ref().map_or(Ok(()), editor::Editor::save))
+    }
+
+    #[qslot]
+    fn check_editor(&self) -> String {
+        reply(
+            self.editor
+                .as_ref()
+                .map_or(Ok(()), editor::Editor::ensure_clean),
+        )
+    }
+
+    #[qslot]
+    fn reset_editor(&mut self) {
+        self.editor.take();
     }
 
     #[qslot]
@@ -118,10 +179,34 @@ impl Backend {
 
     #[qslot]
     fn configure(&self, action: String, prefix: String, name: String) -> String {
-        reply(
-            self.root()
-                .and_then(|root| builder::change(root, &action, &prefix, &name)),
-        )
+        reply((|| {
+            if let Some(editor) = &self.editor {
+                editor.ensure_clean()?;
+            }
+            builder::change(self.root()?, &action, &prefix, &name)
+        })())
+    }
+
+    #[qslot]
+    fn panel_sessions(&mut self) -> String {
+        json!({ "output": self.output.id(), "errors": self.errors.id() }).to_string()
+    }
+
+    #[qslot]
+    fn append_output(&mut self, content: String, heading: bool) {
+        self.output.append(&content, heading.then_some(36));
+    }
+
+    #[qslot]
+    fn set_errors(&mut self, content: String, highlight: bool) {
+        self.errors.clear();
+        self.errors
+            .append(&content, Some(if highlight { 31 } else { 39 }));
+    }
+
+    #[qslot]
+    fn clear_output(&mut self) {
+        self.output.clear();
     }
 
     #[qslot]

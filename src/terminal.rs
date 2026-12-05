@@ -19,9 +19,13 @@ use alacritty_terminal::{
     sync::FairMutex,
     term::{Config, cell::Flags, color::Colors, point_to_viewport, viewport_to_point},
     tty::{self, Options, Shell},
-    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
+    vte::{
+        Params, Parser, Perform,
+        ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
+    },
 };
 use anyhow::{Context, Result};
+use std::fmt::Write as _;
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Weak<Terminal>>>> =
@@ -150,26 +154,133 @@ impl Session {
             .context("Starting terminal I/O")?;
         let _ = events.sender.set(io.channel());
         io.spawn();
+        Ok(Self::register(term, events))
+    }
+
+    fn register(term: Arc<FairMutex<Term<Listener>>>, events: Arc<Events>) -> Self {
         let terminal = Arc::new(Terminal { term, events });
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         SESSIONS
             .lock()
             .unwrap()
             .insert(id, Arc::downgrade(&terminal));
-        Ok(Self { id, terminal })
+        Self { id, terminal }
     }
 
     pub fn id(&self) -> u32 {
         self.id
     }
 
-    #[cfg(test)]
     pub fn exit_status(&self) -> Option<i32> {
         self.terminal
             .events
             .exited
             .load(Ordering::Acquire)
             .then(|| self.terminal.events.status.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    session: Option<Session>,
+    parser: Parser,
+    processor: Processor,
+}
+
+impl Transcript {
+    pub fn id(&mut self) -> u32 {
+        self.session
+            .get_or_insert_with(|| {
+                let events = Arc::new(Events {
+                    observer: Mutex::new(None),
+                    sender: OnceLock::new(),
+                    size: Mutex::new(INITIAL_SIZE),
+                    clipboard: Mutex::new(None),
+                    exited: AtomicBool::new(false),
+                    status: AtomicI32::new(-1),
+                });
+                let mut term = Term::new(
+                    Config::default(),
+                    &Size(INITIAL_SIZE),
+                    Listener(events.clone()),
+                );
+                self.processor.advance(&mut term, b"\x1b[?25l");
+                Session::register(Arc::new(FairMutex::new(term)), events)
+            })
+            .id()
+    }
+
+    pub fn clear(&mut self) {
+        self.parser = Parser::default();
+        self.processor = Processor::default();
+        if let Some(session) = &self.session {
+            let terminal = &session.terminal;
+            self.processor.advance(
+                &mut *terminal.term.lock(),
+                b"\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[?25l",
+            );
+            terminal.events.wake();
+        }
+    }
+
+    pub fn append(&mut self, text: &str, color: Option<u8>) {
+        self.id();
+        let terminal = &self.session.as_ref().unwrap().terminal;
+        let mut printable = LogText(String::new());
+        if let Some(color) = color {
+            let _ = write!(printable.0, "\x1b[{color}m");
+            for character in text.chars() {
+                match character {
+                    '\n' => printable.execute(b'\n'),
+                    '\t' => printable.execute(b'\t'),
+                    character if !character.is_control() => printable.print(character),
+                    _ => (),
+                }
+            }
+            printable.0.push_str("\x1b[0m");
+        } else {
+            self.parser.advance(&mut printable, text.as_bytes());
+        }
+        self.processor
+            .advance(&mut *terminal.term.lock(), printable.0.as_bytes());
+        terminal.events.wake();
+    }
+}
+
+// A transcript accepts colors and line formatting from a child process.
+// It never interprets cursor movement, terminal queries or clipboard requests.
+struct LogText(String);
+
+impl Perform for LogText {
+    fn print(&mut self, character: char) {
+        self.0.push(character);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            b'\n' => self.0.push_str("\r\n"),
+            b'\r' | b'\t' => self.0.push(char::from(byte)),
+            _ => (),
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediate: &[u8], ignored: bool, action: char) {
+        if ignored || !intermediate.is_empty() || action != 'm' {
+            return;
+        }
+        self.0.push_str("\x1b[");
+        for (index, group) in params.iter().enumerate() {
+            if index > 0 {
+                self.0.push(';');
+            }
+            for (position, value) in group.iter().enumerate() {
+                if position > 0 {
+                    self.0.push(':');
+                }
+                let _ = write!(self.0, "{value}");
+            }
+        }
+        self.0.push('m');
     }
 }
 
@@ -558,6 +669,7 @@ pub fn register_item() {
     unsafe { batik_register_terminal_item() };
 }
 
+#[cfg(all(test, unix))]
 impl Session {
     pub fn write_input(&self, bytes: &[u8]) {
         self.terminal.events.write(bytes.to_vec());
@@ -566,6 +678,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::{
         mem::MaybeUninit,
         thread,
@@ -575,6 +688,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_keeps_split_ansi_colors_and_ignores_other_controls() {
+        let mut transcript = Transcript::default();
+        transcript.append("\x1b[38;2;12;", None);
+        transcript.append("34;56mRed\x1b[2J\x1b]52;c;c2VjcmV0\x07 text\n", None);
+        let terminal = &transcript.session.as_ref().unwrap().terminal;
+        let term = terminal.term.lock();
+        let first = &term.grid()[Point::new(alacritty_terminal::index::Line(0), Column(0))];
+        assert_eq!(first.c, 'R');
+        assert_eq!(resolve(first.fg, term.colors()), 0xff0c2238);
+        assert!(terminal.events.clipboard.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn pty_resize_input_and_unicode_truecolor_snapshot() -> Result<()> {
         let root = tempfile::tempdir()?;
         let script = r#"stty -echo; printf 'ready\n'; read -r line; stty size; printf '\033[38;2;12;34;56m界e\314\201 %s\033[0m\n' "$line""#;

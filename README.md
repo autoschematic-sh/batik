@@ -4,20 +4,20 @@ Batik is a Rust and Qt desktop workbench for Autoschematic. A project is a Git w
 
 ## Run
 
-Build on Linux with Rust, a C++ toolchain, CMake, protoc, and Qt 6.10 or later. QtBridge needs Qt Base development and private headers, Qt Declarative development headers, and the Qt Quick Controls and Dialogs modules. Set `QMAKE=qmake6` if your default qmake belongs to Qt 5. Install Neovim for the embedded read-only viewer.
+Build on Linux with Rust, a C++ toolchain, CMake, protoc, and Qt 6.10 or later. QtBridge needs Qt Base development and private headers, Qt Declarative development headers, and the Qt Quick Controls and Dialogs modules. Set `QMAKE=qmake6` if your default qmake belongs to Qt 5. Install Neovim for embedded source viewing and configuration editing.
 
 ```sh
 cargo run --locked
 cargo run --locked -- /path/to/your/repository
 ```
 
-Invalid `autoschematic.ron` does not prevent opening the working tree: Batik opens the configuration in the viewer and shows parse errors in Output. Fix the file externally and Batik reloads it automatically. Connector operations wait for a valid configuration.
+If `autoschematic.ron` is invalid, Batik opens the project and shows the parse error in **Errors**. Edit the configuration in Neovim and save with **:write** or the platform Save shortcut. Batik reloads it and clears the parse error after a successful repair. Connector operations wait for a valid configuration.
 
 Launching without a folder shows recent projects. **File → Open project** uses the system folder chooser. On KDE, Batik prefers KDialog. On GTK desktops, it prefers Zenity. Qt handles folder selection when neither helper is available.
 
 ## Inspect a project
 
-Open files from the activity rail. Each file has its own read-only Neovim session. Its cursor, search and scroll position survive tab switches. Double-click a tab or use its context menu to pin it. The preferences gear controls the agent sidebar, which reserves space for a future integration. Choose a saved color theme from **Theme** or **Preferences**, including Solarized Dark/Light, Dracula, Nord, Gruvbox, Catppuccin, One Dark and GitHub Light. The palette applies to the workbench, terminal and source viewers.
+Open files from the activity rail. Local tabs share one Neovim process and retain their cursor and scroll positions. The status bar lock indicates whether the current file is editable. Double-click a tab or use its context menu to pin it. The preferences gear controls the agent sidebar, which reserves space for a future integration. Choose a saved color theme from **Theme** or **Preferences**, including Solarized Dark/Light, Dracula, Nord, Gruvbox, Catppuccin, One Dark and GitHub Light. The palette applies to the workbench, terminal and source viewers.
 
 **Remote resources** lists the selected prefix and connector. Select a resource for a snapshot. From the snapshot tab's context menu, open its comparison if a local definition exists. From **Files**, right-click a resource and choose **Rescan Infra** to fetch a fresh comparison. Batik resolves the owner using the connector's prefix-relative `filter()` result. It caches claims and misses per connector process. Adding a connector lets it check previously unclaimed addresses again. The file tree uses distinct icons for configured prefixes, resources and connector-specific files.
 
@@ -38,9 +38,9 @@ The map scans saved RON, JSON, and YAML definitions in configured prefixes, incl
 
 ## Terminal and editor
 
-Open **View → Project terminal** or press **Ctrl+Shift+T** from the workbench to start a shell in the project root. Run commands such as `autoschematic --help` there. The panel's **Output** tab shows connector activity. The **Terminal** tab retains the shell and its scrollback when you switch tabs or hide the panel.
+Open **View → Project terminal** or press **Ctrl+Shift+T** from the workbench to start a shell in the project root. Run commands such as `autoschematic --help` there. **Output** shows connector activity and preserves ANSI colors. **Errors** shows configuration errors, operation failures and diagnostics from open files. **Terminal** retains the shell and its scrollback when you switch tabs or hide the panel.
 
-Batik launches `nvim --clean -R -M` for local UTF-8 text files up to 2 MiB. The isolated viewer enables syntax highlighting and starts `autoschematic-lsp` for RON, JSON and YAML when available. Press **K** or pause the mouse/cursor over a symbol for hover documentation. Files remain read-only. If Neovim is unavailable, the file opens in the built-in read-only preview.
+Batik launches an isolated Neovim instance for local UTF-8 text files up to 2 MiB. The editor enables syntax highlighting and shares one `autoschematic-lsp` process across the project's RON, JSON and YAML tabs when available. Press **K** or pause over a symbol to see hover documentation. Pointer hover leaves the editing cursor in place. Only `autoschematic.ron` is editable. If Neovim is unavailable, local files open in the built-in read-only preview.
 
 Use **Ctrl+Shift+C** to copy a selection and **Ctrl+Shift+V** to paste. Mouse-aware programs receive terminal mouse events. Hold **Shift** during a drag to select terminal text, or while scrolling to browse shell history.
 
@@ -80,7 +80,7 @@ For a shared-network change, a network engineer proposing a VPC replacement need
 
 ## Implementation
 
-Rust uses the configuration types and connector runtime from `autoschematic-core` 0.14.2. A persistent worker runs in each open repository's directory and owns its connector processes. Closing the project releases those processes and their filter caches. QtBridge embeds the QML interface. Read-only Neovim and the project shell share a PTY engine backed by `alacritty_terminal` and a native `TerminalSurface` that draws changed rows through the Qt Quick scene graph.
+Rust uses the configuration types and connector runtime from `autoschematic-core` 0.14.9. A persistent worker runs in each open repository's directory and owns its connector processes. Closing the project releases those processes and their filter caches. QtBridge embeds the QML interface. Neovim and the project shell use a PTY engine backed by `alacritty_terminal`. They use the same native `TerminalSurface` as the Output and Errors transcripts.
 
 `TerminalSurface` uses its window's scene graph and owns its nodes with the item. Additional renderers can attach as sibling Qt Quick items, with device and texture integration scoped to the renderer that needs it.
 
@@ -92,4 +92,8 @@ QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software qmltestrunner-qt6 -input tes
 
 ## Packaging
 
-See [packaging/README.md](packaging/README.md) for native packaging and mandatory macOS notarization, and [website/README.md](website/README.md) for the existing batik.sh download integration. The manual Desktop builds workflow prepares Linux and both Mac architectures. Native Windows and connector binary distribution still need upstream work, tracked in [agent_todo/release_work.md](agent_todo/release_work.md).
+See [packaging/README.md](packaging/README.md) for AppImage, macOS DMG and Windows installer builds, and [website/README.md](website/README.md) for the batik.sh download integration.
+
+## License
+
+Batik is licensed under the [GNU Affero General Public License, version 3](LICENSE).

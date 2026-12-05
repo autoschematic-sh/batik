@@ -58,6 +58,15 @@ Canvas {
             line([3,2,3,14]); line([8,5,14,5]); line([11,2,11,8]); line([8,12,14,12]); break
         case "pin":
             line([6,2,13,5,11,6,10,9,10.5,11,4,8,6,7,7,4,6,2]); line([7,9,4,14]); break
+        case "lock":
+        case "unlock":
+            c.strokeRect(3.5,7,9,7)
+            c.beginPath(); c.moveTo(5.5,7); c.lineTo(5.5,4.5)
+            c.arc(8,4.5,2.5,Math.PI,2*Math.PI)
+            if (shape === "lock") c.lineTo(10.5,7)
+            c.stroke()
+            line([8,10,8,11.5])
+            break
         case "agent":
             line([2,3,14,3,14,11,8,11,4,14,4,11,2,11,2,3]); line([5,7,7,7]); line([9,7,11,7]); break
         case "down":

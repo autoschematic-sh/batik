@@ -68,7 +68,11 @@ def package(args, bundle, bindir):
     env = os.environ.copy()
     if args.platform == "linux-x86_64":
         env.update({"QML_SOURCES_PATHS": str(ROOT / "ui"), "OUTPUT": str(args.output / "Batik-linux-x86_64.AppImage"), "ARCH": "x86_64"})
-        command = ["linuxdeploy", "--appdir", bundle, "--plugin", "qt", "--output", "appimage"]
+        command = [
+            "linuxdeploy", "--appdir", bundle, "--plugin", "qt", "--output", "appimage",
+            "--desktop-file", ROOT / "packaging/batik.desktop",
+            "--icon-file", ROOT / "packaging/batik.svg",
+        ]
         for binary in ("batik", "autoschematic", "autoschematic-lsp"):
             command.extend(["--executable", bindir / binary])
         run(*command, env=env)
@@ -98,7 +102,8 @@ def package(args, bundle, bindir):
         run("ISCC.exe", f"/DStageDir={bundle}", f"/DOutputDir={args.output}", f"/DAppVersion={args.version}", ROOT / "packaging/windows.iss")
     if not artifact.is_file():
         raise ValueError(f"Packager did not create {artifact}")
-    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    with artifact.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     artifact.with_name(artifact.name + ".sha256").write_text(f"{digest}  {artifact.name}\n")
     print(artifact)
 

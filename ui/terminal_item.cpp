@@ -300,6 +300,7 @@ class TerminalSurface : public QQuickItem {
     Q_PROPERTY(uint sessionId READ sessionId WRITE setSessionId NOTIFY sessionIdChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontFamilyChanged)
     Q_PROPERTY(bool hostSave MEMBER m_hostSave)
+    Q_PROPERTY(bool readOnly MEMBER m_readOnly)
     Q_PROPERTY(bool running READ running NOTIFY processChanged)
     Q_PROPERTY(int exitStatus READ exitStatus NOTIFY processChanged)
 
@@ -432,7 +433,16 @@ protected:
             return;
         }
         const auto mods = event->modifiers();
-        if (mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
+        if (m_readOnly && (event->matches(QKeySequence::Copy) ||
+                           (mods == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_C))) {
+            copy(QClipboard::Clipboard);
+        } else if (m_readOnly && (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown)) {
+            batik_terminal_scroll(m_view, (event->key() == Qt::Key_PageUp ? 1 : -1) * lines());
+            update();
+        } else if (m_readOnly) {
+            event->ignore();
+            return;
+        } else if (mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
             if (event->key() == Qt::Key_C)
                 copy(QClipboard::Clipboard);
             else if (event->key() == Qt::Key_V)
@@ -452,7 +462,7 @@ protected:
 
     void inputMethodEvent(QInputMethodEvent *event) override
     {
-        if (!m_view) {
+        if (!m_view || m_readOnly) {
             event->ignore();
             return;
         }
@@ -465,7 +475,7 @@ protected:
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override
     {
         if (query == Qt::ImEnabled)
-            return m_view != nullptr;
+            return m_view != nullptr && !m_readOnly;
         if (query == Qt::ImCursorRectangle) {
             int32_t x = 0, y = lines() - 1;
             if (m_view)
@@ -769,6 +779,8 @@ private:
 
     void paste(QClipboard::Mode clipboard)
     {
+        if (m_readOnly)
+            return;
         auto text = QGuiApplication::clipboard()->text(clipboard).toUtf8();
         if (text.isEmpty())
             return;
@@ -912,6 +924,7 @@ private:
     int m_mouseButton = 3;
     bool m_selecting = false;
     bool m_hostSave = false;
+    bool m_readOnly = false;
 };
 
 extern "C" void batik_register_terminal_item()

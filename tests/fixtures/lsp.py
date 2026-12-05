@@ -4,6 +4,12 @@ import json
 import os
 import sys
 
+def send(message):
+    packet = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(packet)}\r\n\r\n".encode() + packet)
+    sys.stdout.buffer.flush()
+
+
 while True:
     headers = {}
     while line := sys.stdin.buffer.readline():
@@ -19,6 +25,23 @@ while True:
         log.write(json.dumps({"cwd": os.getcwd(), **message}) + "\n")
     if method == "exit":
         break
+    if method == "textDocument/didOpen":
+        document = message["params"]["textDocument"]
+        if document["uri"].endswith("/example.ron"):
+            send({
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": document["uri"],
+                    "diagnostics": [{
+                        "range": {
+                            "start": {"line": 1, "character": 2},
+                            "end": {"line": 1, "character": 7},
+                        },
+                        "severity": 1,
+                        "message": "Batik fixture diagnostic",
+                    }],
+                },
+            })
     if "id" not in message:
         continue
     result = None
@@ -26,6 +49,4 @@ while True:
         result = {"capabilities": {"textDocumentSync": 1, "hoverProvider": True}}
     elif method == "textDocument/hover":
         result = {"contents": {"kind": "markdown", "value": "Batik fixture hover documentation"}}
-    packet = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
-    sys.stdout.buffer.write(f"Content-Length: {len(packet)}\r\n\r\n".encode() + packet)
-    sys.stdout.buffer.flush()
+    send({"id": message["id"], "result": result})

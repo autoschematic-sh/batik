@@ -269,7 +269,11 @@ impl Runtime {
             "installations" => return Ok(builder::installations(&self.config)),
             "install" => {
                 // The CLI's install command acts on all packages in the current configuration.
-                let result = tokio::process::Command::new("autoschematic")
+                let mut command = tokio::process::Command::new("autoschematic");
+                if std::env::var_os("CARGO_TERM_COLOR").is_none() {
+                    command.env("CARGO_TERM_COLOR", "always");
+                }
+                let result = command
                     .arg("install")
                     .stdout(std::process::Stdio::from(std::io::stderr()))
                     .stderr(std::process::Stdio::inherit())
