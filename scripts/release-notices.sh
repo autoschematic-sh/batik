@@ -8,6 +8,11 @@ cp "$runtime/LICENSE" "$notices/Autoschematic.txt"
 curl --fail --silent --show-error --location --retry 3 \
     https://raw.githubusercontent.com/neovim/neovim/v0.12.7/LICENSE.txt \
     -o "$notices/Neovim.txt"
+if [[ "$(uname -s)" == Darwin ]]; then
+    curl --fail --silent --show-error --location --retry 3 \
+        https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.4/LICENSE.txt \
+        -o "$notices/OpenSSL.txt"
+fi
 for license in LGPL-3.0-only GPL-3.0-only Qt-GPL-exception-1.0; do
     curl --fail --silent --show-error --location --retry 3 \
         "https://raw.githubusercontent.com/qt/qtbase/v6.10.1/LICENSES/$license.txt" \

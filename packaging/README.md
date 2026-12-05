@@ -1,48 +1,34 @@
-Batik's end-user formats are `Batik-linux-x86_64.AppImage`, `Batik-macos-universal.dmg`, and `Batik-windows-x86_64-setup.exe`. Connectors stay outside these bundles and use the Autoschematic catalogue.
+Batik ships a Linux x86_64 AppImage, a universal macOS DMG, and a per-user Windows x86_64 installer. The bundles include Autoschematic 0.14.9, its language server and Neovim 0.12.7. Connectors are installed separately.
 
-The manual **Desktop builds** GitHub workflow builds Linux x86_64 and both macOS architectures. macOS uses `getmac` as in `4limb-taiko`. Its uploaded binaries are intermediate packaging inputs. Native Windows compilation is blocked by the Unix socket transport in `autoschematic-core` 0.14.2; the installer definition is prepared for a portable upstream version.
+## Build and publish
 
-Build Batik with `cargo build --release --locked`. Packaging scripts need Python 3.12 or later. The release profile optimizes for size, uses thin LTO and one codegen unit, and removes debug information. Avoid `target-cpu=native`, which would limit the machines that can run a release.
+Run **Desktop release builds** from GitHub Actions on the release commit. It builds all three installers on their native hosts and uploads the finished artifacts and SHA-256 sidecars. Download the artifacts from the successful run into one directory, verify the sidecars, and publish them together under the version tag on the same commit. Generate the batik.sh manifest from the published bytes with `scripts/download-manifest.py`. See [website/README.md](../website/README.md).
 
-Fetch the CLI and LSP from an official, pinned GitHub release. Both are currently in the CLI's archive. The fetcher requires an independently verified archive SHA-256 and verifies it before extraction:
+The macOS job uses these encrypted Actions secrets. The job imports the Developer ID Application certificate and App Store Connect API key into a temporary keychain. It signs the application and nested executables, submits the application and disk image to Apple, and staples and validates both.
+
+- `BATIK_APPLE_CERTIFICATE` for the base64-encoded PKCS#12 container
+- `BATIK_APPLE_CERTIFICATE_PASSWORD` for the container password
+- `BATIK_APPLE_API_KEY` for the Apple API private key
+- `BATIK_APPLE_API_KEY_ID` and `BATIK_APPLE_API_ISSUER` for the Apple API identifiers
+
+## Local staging
+
+Download pinned runtimes and build Batik with the native Qt 6.10 toolchain. `packaging/runtime-assets.json` pins all four Autoschematic and Neovim archives to their SHA-256 digests.
 
 ```sh
+cargo build --release --locked
 python3 scripts/fetch-runtime.py \
-  --version 0.14.8 \
-  --target x86_64-unknown-linux-gnu \
-  --sha256 "$AUTOSCHEMATIC_ARCHIVE_SHA256" \
-  --output dist/runtime
-```
-
-Use `x86_64-apple-darwin` and `aarch64-apple-darwin` for the two macOS helper archives. Put `batik`, `autoschematic`, and `autoschematic-lsp` for each architecture into separate input directories, then combine them on macOS:
-
-```sh
-bash scripts/universal-macos.sh dist/x86_64 dist/arm64 dist/universal
-```
-
-Package on the destination OS, with Qt deployment tools on `PATH` and a directory of the bundled components' license notices:
-
-```sh
+  --target x86_64-unknown-linux-gnu --with-neovim --output dist/runtime
+bash scripts/release-notices.sh dist/runtime dist/notices
 python3 scripts/package-release.py \
   --platform linux-x86_64 --version 0.1.0 \
   --binary target/release/batik \
   --autoschematic dist/runtime/autoschematic \
   --lsp dist/runtime/autoschematic-lsp \
-  --licenses /path/to/bundled-notices \
-  --output dist/package
+  --neovim dist/runtime/neovim \
+  --licenses dist/notices --output dist/package
 ```
 
-Use `--stage-only` to inspect the directory structure without invoking platform tools. Each invocation needs a fresh output directory; it refuses to merge with an old bundle. For Linux, install `linuxdeploy` with its Qt and AppImage plugins; `QML_SOURCES_PATHS` is set to the embedded QML sources. linuxdeploy generates the AppRun launcher and its Qt environment hooks. For Windows, install `windeployqt` and Inno Setup 6 with `ISCC.exe` on `PATH`. The Windows installer is per user and includes an uninstaller.
+Use `--stage-only` to inspect the bundle. Each invocation needs a fresh output directory. Linux needs `linuxdeploy` with the Qt and AppImage plugins. Windows needs `windeployqt` and Inno Setup. For macOS, assemble universal binaries using `scripts/universal-macos.sh` and `scripts/universal-neovim.py`. Local macOS packaging requires `APPLE_SIGNING_IDENTITY` and `BATIK_NOTARY_PROFILE`.
 
-For macOS, use the three universal binaries and `--platform macos-universal`. Import the Developer ID Application certificate into the build runner's keychain. Create a notarytool profile interactively with `xcrun notarytool store-credentials batik-release`. Set `APPLE_SIGNING_IDENTITY` to the certificate identity and `BATIK_NOTARY_PROFILE=batik-release`. The package script deploys Qt, signs all embedded Mach-O helpers and libraries before their enclosing bundles, submits and waits for acceptance, staples and validates the app, and then creates, signs, notarizes and staples the DMG. Ad-hoc signing is rejected. Failed notarization never produces an advertised release.
-
-`--neovim` can stage a Neovim distribution containing `bin/` and `share/`. It must have the destination architecture and its own runtime dependencies; packaging that optional runtime across platforms still needs validation. Without it, Batik finds a system Neovim or uses its built-in preview. Batik locates its bundled CLI/LSP beside its executable even when launched from Finder or a desktop shortcut.
-
-The packager writes a SHA-256 sidecar after the final artifact is complete. Generate website metadata from these final bytes with `scripts/download-manifest.py`; see `website/README.md`. Publishing releases and deploying the landing page require their own configured destinations.
-
-Local checks:
-
-```sh
-python3 -m unittest discover -s scripts/tests
-node --test tests/download.test.mjs
-```
+Run `python3 -m unittest discover -s scripts/tests` and `node --test tests/download.test.mjs` for the release script checks.

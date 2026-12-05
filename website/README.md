@@ -7,11 +7,11 @@ After publishing the final installers to GitHub, generate the site's manifest fr
 ```sh
 python3 scripts/download-manifest.py \
   --version 0.1.0 \
-  --base-url https://github.com/OWNER/REPO/releases/download/v0.1.0 \
+  --base-url https://github.com/autoschematic-sh/batik/releases/download/v0.1.0 \
   --artifacts dist \
   --output ../batik.sh/public/releases.json
 ```
 
-Replace `OWNER/REPO` with the release repository. Build `../batik.sh` and regenerate its ConfigMap through its documented infrastructure workflow. Deployment is separate from this source change.
+Build `../batik.sh` and regenerate its ConfigMap through its documented infrastructure workflow. Deployment is separate from this source change.
 
-When editing `download.mjs`, copy it to `../batik.sh/public/download.mjs` before rebuilding. Run `node --test tests/download.test.mjs` from the Batik repository.
+The React site has its own download module in `../batik.sh/public/download.mjs`. Preserve that module’s exports when making changes to platform detection.
