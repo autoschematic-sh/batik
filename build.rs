@@ -24,7 +24,10 @@ fn main() {
 
     let mut build = cc::Build::new();
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        build.flag("/Zc:__cplusplus");
+        build.flag("/Zc:__cplusplus").flag("/permissive-");
+    }
+    for framework in qt.framework_paths() {
+        build.flag(format!("-F{}", framework.display()));
     }
     build
         .cpp(true)
