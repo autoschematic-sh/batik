@@ -25,7 +25,7 @@ jobs:
             qt-host: linux
             qt-arch: linux_gcc_64
           - runner: macos-15
-            platform: macos-universal
+            platform: macos-build-inputs
             target: aarch64-apple-darwin,x86_64-apple-darwin
             qt-host: mac
             qt-arch: clang_64
@@ -99,7 +99,24 @@ jobs:
           with open("Cargo.toml", "rb") as source:
               print(f"BATIK_VERSION={tomllib.load(source)['package']['version']}")
           PY
+      - name: Stage macOS build inputs
+        if: runner.os == 'macOS'
+        run: |
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            mkdir -p "dist/macos-input/$target"
+            cp "target/$target/release/batik" "dist/macos-input/$target/batik"
+          done
+      - name: Upload macOS build inputs
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: batik-macos-build-inputs
+          path: dist/macos-input/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Fetch runtime archives
+        if: runner.os != 'macOS'
         run: |
           IFS=, read -ra targets <<< '${{ matrix.target }}'
           for target in "${targets[@]}"; do
@@ -125,17 +142,65 @@ jobs:
           else
             dist/package/Batik/bin/batik.exe --help
           fi
-      - name: Assemble universal macOS binaries
-        if: runner.os == 'macOS'
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'macOS'
+        with:
+          name: batik-${{ matrix.platform }}
+          path: |
+            dist/package/Batik-*.AppImage
+            dist/package/Batik-*.exe
+            dist/package/Batik-*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos-package:
+    name: macOS sign, notarize and package
+    needs: packages
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_VERSION: "6.10.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          arch: clang_64
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: batik-macos-build-inputs
+          path: dist/macos-build
+      - name: Fetch verified runtime archives
         run: |
           for target in x86_64-apple-darwin aarch64-apple-darwin; do
-            cp "target/$target/release/batik" "dist/runtime/$target/batik"
+            python scripts/fetch-runtime.py --target "$target" --with-neovim --output "dist/runtime/$target"
+          done
+          bash scripts/release-notices.sh dist/runtime/aarch64-apple-darwin dist/notices
+          python - <<'PYTHON' >> "$GITHUB_ENV"
+          import tomllib
+          with open("Cargo.toml", "rb") as source:
+              print(f"BATIK_VERSION={tomllib.load(source)['package']['version']}")
+          PYTHON
+      - name: Assemble universal macOS binaries
+        run: |
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cp "dist/macos-build/$target/batik" "dist/runtime/$target/batik"
           done
           bash scripts/universal-macos.sh dist/runtime/x86_64-apple-darwin dist/runtime/aarch64-apple-darwin dist/universal
           python scripts/universal-neovim.py dist/runtime/x86_64-apple-darwin/neovim \
             dist/runtime/aarch64-apple-darwin/neovim dist/universal/neovim
       - name: Sign, notarize and package macOS
-        if: runner.os == 'macOS'
         env:
           BATIK_APPLE_CERTIFICATE: ${{ secrets.BATIK_APPLE_CERTIFICATE }}
           BATIK_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.BATIK_APPLE_CERTIFICATE_PASSWORD }}
@@ -151,12 +216,10 @@ jobs:
           dist/package/Batik.app/Contents/MacOS/nvim/bin/nvim --version | head -n 3
       - uses: actions/upload-artifact@v4
         with:
-          name: batik-${{ matrix.platform }}
+          name: batik-macos-universal
           path: |
-            dist/package/Batik-*.AppImage
-            dist/package/Batik-*.dmg
-            dist/package/Batik-*.exe
-            dist/package/Batik-*.sha256
+            dist/package/Batik-macos-universal.dmg
+            dist/package/Batik-macos-universal.dmg.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

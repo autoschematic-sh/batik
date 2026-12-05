@@ -12,13 +12,13 @@ if [[ -e "$output_dir" ]]; then
   exit 1
 fi
 for binary in batik autoschematic autoschematic-lsp; do
-  lipo -verify_arch x86_64 "$x64_dir/$binary"
-  lipo -verify_arch arm64 "$arm_dir/$binary"
+  lipo "$x64_dir/$binary" -verify_arch x86_64
+  lipo "$arm_dir/$binary" -verify_arch arm64
 done
 mkdir -p "$output_dir"
 for binary in batik autoschematic autoschematic-lsp; do
-  lipo -create "$x64_dir/$binary" "$arm_dir/$binary" -output "$output_dir/$binary"
+  lipo "$x64_dir/$binary" "$arm_dir/$binary" -create -output "$output_dir/$binary"
   strip -x "$output_dir/$binary"
   chmod +x "$output_dir/$binary"
-  lipo -verify_arch x86_64 arm64 "$output_dir/$binary"
+  lipo "$output_dir/$binary" -verify_arch x86_64 arm64
 done

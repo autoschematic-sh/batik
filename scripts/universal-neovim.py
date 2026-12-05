@@ -22,9 +22,9 @@ def combine(x64, arm64, output):
             continue
         if "Mach-O" in subprocess.check_output(["file", "-b", source], text=True):
             destination = output / path
-            subprocess.run(["lipo", "-create", source, other, "-output", destination], check=True)
+            subprocess.run(["lipo", source, other, "-create", "-output", destination], check=True)
             shutil.copymode(source, destination)
-            subprocess.run(["lipo", "-verify_arch", "x86_64", "arm64", destination], check=True)
+            subprocess.run(["lipo", destination, "-verify_arch", "x86_64", "arm64"], check=True)
         elif source.read_bytes() != other.read_bytes():
             raise ValueError(f"Neovim runtime data differs across architectures: {path}")
 

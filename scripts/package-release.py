@@ -80,7 +80,7 @@ def package(args, bundle, bindir):
     elif args.platform == "macos-universal":
         # Every executable in the all-in-one app must support both architectures.
         for name in ("batik", "autoschematic", "autoschematic-lsp"):
-            run("lipo", "-verify_arch", "x86_64", "arm64", bindir / name)
+            run("lipo", bindir / name, "-verify_arch", "x86_64", "arm64")
         run("macdeployqt", bundle, f"-qmldir={ROOT / 'ui'}", "-always-overwrite",
             f"-executable={bindir / 'autoschematic'}", f"-executable={bindir / 'autoschematic-lsp'}")
         # Signing is mandatory: no unsigned/ad-hoc release path.
