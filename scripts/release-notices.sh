@@ -18,8 +18,9 @@ for license in LGPL-3.0-only GPL-3.0-only Qt-GPL-exception-1.0; do
         "https://raw.githubusercontent.com/qt/qtbase/v6.10.1/LICENSES/$license.txt" \
         -o "$notices/Qt/$license.txt"
 done
-cat > "$notices/Source.txt" <<'NOTICE'
-Batik source: https://github.com/autoschematic-sh/batik/tree/v0.1.0
+version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+cat > "$notices/Source.txt" <<NOTICE
+Batik source: https://github.com/autoschematic-sh/batik/tree/v$version
 Autoschematic source: https://github.com/autoschematic-sh/autoschematic/tree/v0.14.9
 Neovim source: https://github.com/neovim/neovim/tree/v0.12.7
 Qt source: https://download.qt.io/official_releases/qt/6.10/6.10.1/single/

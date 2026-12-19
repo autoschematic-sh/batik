@@ -58,7 +58,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build libssl-dev libgl1-mesa-dev libegl1 libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 desktop-file-utils
+          sudo apt-get install -y build-essential cmake ninja-build libdbus-1-dev libssl-dev libgl1-mesa-dev libegl1 libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 desktop-file-utils
           tools="$RUNNER_TEMP/batik-tools"
           mkdir -p "$tools"
           curl -fsSL --retry 3 https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage -o "$tools/linuxdeploy"
@@ -88,6 +88,12 @@ jobs:
           host: ${{ matrix.qt-host }}
           arch: ${{ matrix.qt-arch }}
           cache: true
+      - name: Check packaging and workbench interactions
+        if: runner.os == 'Linux'
+        run: |
+          python -m unittest discover -s scripts/tests
+          node --test tests/download.test.mjs
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software qmltestrunner -input tests/ui
       - name: Build Batik
         run: |
           IFS=, read -ra targets <<< '${{ matrix.target }}'
@@ -137,10 +143,10 @@ jobs:
             --lsp "$runtime/autoschematic-lsp$suffix" --neovim "$runtime/neovim" \
             --licenses dist/notices --output dist/package
           if [[ "$RUNNER_OS" == Linux ]]; then
-            dist/package/Batik-linux-x86_64.AppImage --help
+            dist/package/Batik-linux-x86_64.AppImage --version | grep -Fx "Batik $BATIK_VERSION"
             QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 6s dist/package/Batik-linux-x86_64.AppImage || test "$?" -eq 124
           else
-            dist/package/Batik/bin/batik.exe --help
+            dist/package/Batik/bin/batik.exe --version | tr -d '\r' | grep -Fx "Batik $BATIK_VERSION"
           fi
       - uses: actions/upload-artifact@v4
         if: runner.os != 'macOS'
@@ -212,7 +218,7 @@ jobs:
             --binary dist/universal/batik --autoschematic dist/universal/autoschematic \
             --lsp dist/universal/autoschematic-lsp --neovim dist/universal/neovim \
             --licenses dist/notices --output dist/package
-          dist/package/Batik.app/Contents/MacOS/batik --help
+          dist/package/Batik.app/Contents/MacOS/batik --version | grep -Fx "Batik $BATIK_VERSION"
           dist/package/Batik.app/Contents/MacOS/nvim/bin/nvim --version | head -n 3
       - uses: actions/upload-artifact@v4
         with:

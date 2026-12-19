@@ -23,5 +23,8 @@ pub fn register() {
     include_bytes_qml!("TerminalEditor.qml", "batik");
     include_bytes_qml!("Document.qml", "batik");
     include_bytes_qml!("OutputPane.qml", "batik");
+    include_bytes_qml!("AgentPane.qml", "batik");
+    include_bytes_qml!("AgentPlan.qml", "batik");
+    include_bytes_qml!("AgentSettings.qml", "batik");
     include_bytes_qml!("qmldir", "batik");
 }

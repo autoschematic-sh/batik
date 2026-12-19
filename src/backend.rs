@@ -13,7 +13,9 @@ use qtbridge::qobject;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{builder, editor, map, picker::Picker, project, remote::Request, terminal, worker};
+use crate::{
+    agent, builder, editor, map, picker::Picker, project, remote::Request, terminal, worker,
+};
 
 pub static WINDOW_READY: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +34,7 @@ impl Drop for MapScan {
 pub struct Backend {
     root: Option<PathBuf>,
     worker: Option<worker::Client>,
+    agent: Option<agent::Session>,
     map_scan: Option<MapScan>,
     picker: Option<Picker>,
     editor: Option<editor::Editor>,
@@ -66,12 +69,49 @@ impl Backend {
     fn select_root(&mut self, root: Option<PathBuf>) {
         if self.root != root {
             self.worker.take();
+            self.agent.take();
             self.map_scan.take();
             self.terminal.take();
             self.editor.take();
             self.root = root;
         }
     }
+
+    fn project_change_allowed(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.agent.as_ref().is_none_or(|agent| !agent.applying()),
+            "Wait for the approved apply to finish before closing the project"
+        );
+        Ok(())
+    }
+
+    fn ensure_workspace_writable(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.agent.as_ref().is_none_or(|agent| !agent.writing()),
+            "Wait for the agent's current operation before editing the working tree"
+        );
+        Ok(())
+    }
+}
+
+fn agent_request(
+    root: Option<&Path>,
+    editor: Option<&editor::Editor>,
+    worker: &mut Option<worker::Client>,
+    command: worker::Command,
+) -> Result<u64> {
+    let writes = match &command {
+        worker::Command::Agent(tool) => tool.change() == agent::tool::WorkspaceChange::Config,
+        worker::Command::Review { approve, .. } => *approve,
+        _ => false,
+    };
+    if writes && let Some(editor) = editor {
+        editor.ensure_clean()?;
+    }
+    if worker.is_none() {
+        *worker = Some(worker::Client::new(root.context("Open a project first")?)?);
+    }
+    worker.as_mut().unwrap().request(command)
 }
 
 #[qobject(Singleton, ConvertToCamelCase)]
@@ -150,16 +190,19 @@ impl Backend {
 
     #[qslot]
     fn save_viewer(&self) -> String {
-        reply(self.editor.as_ref().map_or(Ok(()), editor::Editor::save))
+        reply(
+            self.ensure_workspace_writable()
+                .and_then(|()| self.editor.as_ref().map_or(Ok(()), editor::Editor::save)),
+        )
     }
 
     #[qslot]
     fn check_editor(&self) -> String {
-        reply(
+        reply(self.project_change_allowed().and_then(|()| {
             self.editor
                 .as_ref()
-                .map_or(Ok(()), editor::Editor::ensure_clean),
-        )
+                .map_or(Ok(()), editor::Editor::ensure_clean)
+        }))
     }
 
     #[qslot]
@@ -169,7 +212,47 @@ impl Backend {
 
     #[qslot]
     fn close_project(&mut self) {
-        self.select_root(None);
+        if self.project_change_allowed().is_ok() {
+            self.select_root(None);
+        }
+    }
+
+    #[qslot]
+    fn agent_open(&mut self, directory: String) -> String {
+        reply((|| {
+            if self.agent.is_none() {
+                let directory = url::Url::parse(&directory)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+                    .unwrap_or_else(|| PathBuf::from(directory));
+                anyhow::ensure!(
+                    directory.is_absolute(),
+                    "Batik could not locate its conversation history folder"
+                );
+                self.agent = Some(agent::Session::open(&directory, self.root()?)?);
+            }
+            Ok(self.agent.as_ref().unwrap().view())
+        })())
+    }
+
+    #[qslot]
+    fn agent_action(&mut self, payload: String) -> String {
+        reply((|| {
+            let action = serde_json::from_str(&payload)?;
+            let agent = self
+                .agent
+                .as_mut()
+                .context("Open an agent conversation first")?;
+            agent.action(action, |command| {
+                agent_request(
+                    self.root.as_deref(),
+                    self.editor.as_ref(),
+                    &mut self.worker,
+                    command,
+                )
+            })?;
+            Ok(agent.view())
+        })())
     }
 
     #[qslot]
@@ -180,10 +263,38 @@ impl Backend {
     #[qslot]
     fn configure(&self, action: String, prefix: String, name: String) -> String {
         reply((|| {
+            self.ensure_workspace_writable()?;
             if let Some(editor) = &self.editor {
                 editor.ensure_clean()?;
             }
             builder::change(self.root()?, &action, &prefix, &name)
+        })())
+    }
+
+    #[qslot]
+    fn kube_contexts(&self, prefix: String) -> String {
+        reply(
+            self.root()
+                .and_then(|root| builder::kube_contexts(root, &prefix)),
+        )
+    }
+
+    #[qslot]
+    fn set_kube_context(&self, prefix: String, context: String) -> String {
+        reply((|| {
+            self.ensure_workspace_writable()?;
+            if let Some(editor) = &self.editor {
+                editor.ensure_clean()?;
+            }
+            let root = self.root()?;
+            builder::set_connector_option(
+                root,
+                &prefix,
+                "k8s",
+                agent::tool::ConnectorOption::KubeContext,
+                (!context.is_empty()).then_some(context.as_str()),
+            )?;
+            project::open(root)
         })())
     }
 
@@ -277,10 +388,24 @@ impl Backend {
 
     #[qslot]
     fn open_project(&mut self, path: String) -> String {
-        let result = project::open(Path::new(&path));
+        let result = project::open(Path::new(&path)).and_then(|project| {
+            if self.root.as_deref() != Some(project.root.as_path()) {
+                self.project_change_allowed()?;
+            }
+            Ok(project)
+        });
         if let Ok(project) = &result {
             self.select_root(Some(project.root.clone()));
-            if project.config_error.is_some() {
+            if project.config_error.is_some()
+                && self.agent.as_ref().is_none_or(|agent| !agent.applying())
+            {
+                if self.worker.is_some()
+                    && let Some(agent) = &mut self.agent
+                {
+                    agent.worker_event(
+                        &json!({"stopped":"Autoschematic configuration became invalid"}),
+                    );
+                }
                 self.worker.take();
                 self.map_scan.take();
             }
@@ -291,6 +416,7 @@ impl Backend {
     #[qslot]
     fn create_project(&mut self, path: String, prefix: String, selected: String) -> String {
         reply((|| {
+            self.project_change_allowed()?;
             let connectors: Vec<String> = serde_json::from_str(&selected)?;
             let project = project::create(Path::new(&path), &prefix, &connectors)?;
             self.select_root(Some(project.root.clone()));
@@ -383,6 +509,7 @@ impl Backend {
         outputs: String,
     ) -> String {
         reply(self.root().and_then(|r| {
+            self.ensure_workspace_writable()?;
             project::import(
                 r,
                 &prefix,
@@ -399,23 +526,47 @@ impl Backend {
     fn request(&mut self, payload: String) -> String {
         reply((|| {
             let request: Request = serde_json::from_str(&payload)?;
+            if matches!(request.operation.as_str(), "scan" | "install") {
+                self.ensure_workspace_writable()?;
+            }
             if self.worker.is_none() {
                 self.worker = Some(worker::Client::new(self.root()?)?);
             }
-            self.worker.as_mut().unwrap().request(request)
+            self.worker
+                .as_mut()
+                .unwrap()
+                .request(worker::Command::Ide(request))
         })())
     }
 
     #[qslot]
     fn poll(&mut self) -> String {
-        let Some(worker) = &self.worker else {
-            return String::new();
-        };
-        let (events, stopped) = worker.poll();
-        if stopped {
+        let mut batch = self
+            .worker
+            .as_ref()
+            .map_or_else(worker::Batch::default, worker::Client::poll);
+        if batch.stopped {
             self.worker.take();
         }
-        events
+        let agent_update = if let Some(agent) = &mut self.agent {
+            batch.events.retain(|event| !agent.worker_event(event));
+            agent.poll_model(|command| {
+                agent_request(
+                    self.root.as_deref(),
+                    self.editor.as_ref(),
+                    &mut self.worker,
+                    command,
+                )
+            });
+            agent.updates()
+        } else {
+            serde_json::Value::Null
+        };
+        if batch.events.is_empty() && batch.output.is_empty() && agent_update.is_null() {
+            String::new()
+        } else {
+            json!({"events":batch.events,"output":batch.output,"agent":agent_update}).to_string()
+        }
     }
 
     #[qslot]

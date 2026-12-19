@@ -1,3 +1,6 @@
+mod agent;
+mod review;
+
 use crate::{builder, project};
 use anyhow::{Context, Result, bail, ensure};
 use autoschematic_core::{
@@ -21,6 +24,7 @@ pub struct Request {
     pub connector: String,
     pub address: PathBuf,
     pub paths: Vec<PathBuf>,
+    pub overwrite: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +40,7 @@ pub struct Runtime {
     pub monitor: Monitor,
     config: AutoschematicConfig,
     instances: HashMap<Key, Instance>,
+    pending_plan: Option<review::PendingPlan>,
 }
 
 // Sampling a process must remain possible while it is listing or importing.
@@ -312,7 +317,7 @@ impl Runtime {
                 }
                 return Ok(json!(kinds));
             }
-            "scan" => return self.scan(&req.address).await,
+            "scan" => return self.scan(&req.address, req.overwrite, false).await,
             _ => (),
         }
         let rescan = req.operation == "rescan";
@@ -387,7 +392,7 @@ impl Runtime {
         )
     }
 
-    async fn scan(&mut self, folder: &Path) -> Result<Value> {
+    async fn scan(&mut self, folder: &Path, overwrite: bool, agent: bool) -> Result<Value> {
         if !folder.as_os_str().is_empty() {
             project::check_relative(folder)?;
         }
@@ -418,7 +423,7 @@ impl Runtime {
         targets.sort();
         for (prefix, name, subpath) in targets {
             if let Err(error) = self
-                .import_subpath(&prefix, &name, &subpath, &mut count)
+                .import_subpath(&prefix, &name, &subpath, (overwrite, agent), &mut count)
                 .await
             {
                 let message = format!("{prefix} / {name}: {error:#}");
@@ -439,6 +444,7 @@ impl Runtime {
         prefix: &str,
         name: &str,
         subpath: &Path,
+        (overwrite, agent): (bool, bool),
         count: &mut usize,
     ) -> Result<()> {
         let c = self.connect(prefix, name, true).await?;
@@ -473,6 +479,19 @@ impl Runtime {
                 if !virt.starts_with(subpath) {
                     continue;
                 }
+                if agent
+                    && (!agent::definition_path(&path)
+                        || !c.filter(&virt).await?.intersects(FilterResponse::Resource))
+                {
+                    continue;
+                }
+                if agent {
+                    agent::checked_definition(&path)?;
+                }
+                if !overwrite && project::resolve_components(Path::new("."), &path)?.try_exists()? {
+                    eprintln!("Preserved {}", path.display());
+                    continue;
+                }
                 project::write_import(
                     Path::new("."),
                     prefix,
@@ -481,7 +500,7 @@ impl Runtime {
                     &path,
                     &body.resource_definition,
                     body.outputs.unwrap_or_default(),
-                    true,
+                    overwrite,
                 )?;
                 *count += 1;
                 eprintln!("Imported {}", path.display());

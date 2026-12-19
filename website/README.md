@@ -6,8 +6,8 @@ After publishing the final installers to GitHub, generate the site's manifest fr
 
 ```sh
 python3 scripts/download-manifest.py \
-  --version 0.1.0 \
-  --base-url https://github.com/autoschematic-sh/batik/releases/download/v0.1.0 \
+  --version 0.2.0 \
+  --base-url https://github.com/autoschematic-sh/batik/releases/download/v0.2.0 \
   --artifacts dist \
   --output ../batik.sh/public/releases.json
 ```

@@ -98,7 +98,20 @@ ApplicationWindow {
         else if (Backend.configStamp() !== configStamp) reloadProject()
     }
     onClosing: close => { close.accepted = canLeaveProject() }
+    function showOutput(heading = "") {
+        output.current = "Output"
+        outputVisible = true
+        if (heading) output.append("› " + heading + "\n", true)
+    }
     function request(payload, completed) {
+        const heading = {
+            list: () => "List remote resources · " + payload.prefix + " / " + payload.connector,
+            get: () => "Read remote resource · " + payload.address,
+            rescan: () => "Rescan infrastructure · " + payload.address,
+            scan: () => (payload.overwrite ? "Import with overwrite · " : "Import missing resources · ") + (payload.address || "."),
+            install: () => "autoschematic install"
+        }[payload.operation]
+        if (heading) showOutput(heading())
         const r = JSON.parse(Backend.request(JSON.stringify(payload)))
         if (r.error) { report(r.error); return 0 }
         callbacks.set(r.data, completed)
@@ -111,6 +124,14 @@ ApplicationWindow {
         const packet = Backend.poll()
         if (!packet) return
         const batch = JSON.parse(packet)
+        if (batch.agent) {
+            if (batch.agent.state) agentPane.showConversation(batch.agent.state)
+            else if (batch.agent.delta) agentPane.appendDelta(batch.agent.stream_chat,batch.agent.delta)
+            if (batch.agent.browser && !Qt.openUrlExternally(batch.agent.browser)) agentPane.problem = "Could not open your browser for sign-in."
+            if (batch.agent.show_output) showOutput()
+            output.append(batch.agent.log, batch.agent.show_output)
+            if (batch.agent.change) refreshAgentChanges(batch.agent.change)
+        }
         output.append(batch.output)
         for (const event of batch.events) {
             if (event.stopped) {
@@ -125,6 +146,27 @@ ApplicationWindow {
             callbacks.delete(event.id)
             if (done) done(event)
         }
+    }
+    function agentAction(payload) {
+        const reply = JSON.parse(Backend.agentAction(JSON.stringify(payload)))
+        agentPane.actionFeedback(payload.action,reply.error || reply.data?.storage_error || "")
+        if (!reply.data) return
+        agentPane.showConversation(reply.data)
+        if (payload.action === "send") agentPane.sent()
+    }
+    function refreshAgentChanges(change) {
+        if (change === "config") { reloadProject(); return }
+        if (change === "installations") {
+            if (view === "Connectors") checkInstallations()
+            return
+        }
+        explorer.refreshFiles()
+        for (let i = 0; i < tabs.count; ++i) {
+            const tab = tabs.get(i)
+            if (tab.view === "Local" && !tab.editable) refreshLocal(tab.path)
+        }
+        if (view === "Map") mapView.refresh()
+        if (panel === "Remote resources") listRemote(true)
     }
     function classify(paths) {
         if (project?.configError) return
@@ -175,9 +217,6 @@ ApplicationWindow {
     }
     function install() {
         if (installJob) return
-        output.current = "Output"
-        outputVisible = true
-        output.append("› autoschematic install\n", true)
         installJob = request({operation:"install"}, r => {
             installJob = 0
             if (r.error) report(r.error)
@@ -209,6 +248,7 @@ ApplicationWindow {
         listings = new Map()
         kinds = ({}); installations = ({}); processes = ({})
         output.reset()
+        agentPane.reset()
         outputVisible = false
         note = ""
         project = null
@@ -257,6 +297,9 @@ ApplicationWindow {
         clearWorkspace(false)
         panel = "Files"
         applyConfig(r.data)
+        const chat = JSON.parse(Backend.agentOpen(StandardPaths.writableLocation(StandardPaths.AppLocalDataLocation).toString()))
+        if (chat.data) agentPane.showConversation(chat.data)
+        else agentPane.problem = chat.error
         settings.history = JSON.stringify([project.root,...recent.filter(p => p !== project.root)].slice(0,10))
         settings.sync()
         explorer.localExpanded = new Set()
@@ -452,8 +495,10 @@ ApplicationWindow {
         addTab(view,data.path,0,data,data.prefix,data.connector)
     }
     function importFile(data) {
+        showOutput("Import " + data.path)
         const r = JSON.parse(Backend.importFile(data.prefix,data.connector,data.physical,data.path,data.content,JSON.stringify(data.outputs)))
         if (r.error) {report(r.error); return}
+        output.append("Imported " + data.path + "\n")
         choosePanel("Files")
         explorer.refreshFiles()
         explorer.reveal(data.path)
@@ -461,11 +506,14 @@ ApplicationWindow {
     }
     function scanFolder(path) {
         if (scanJob) return
-        output.current = "Output"
-        outputVisible = true
-        output.append("› Import with overwrite · " + (path || ".") + "\n", true)
+        scanDialog.folder = path
+        overwriteScan.checked = false
+        scanDialog.open()
+    }
+    function importFolder(path, overwrite) {
+        if (scanJob) return
         note = "Scanning infrastructure…"
-        scanJob = request({operation:"scan",address:path}, r => {
+        scanJob = request({operation:"scan",address:path,overwrite:overwrite}, r => {
             scanJob = 0
             explorer.refreshFiles()
             for (let i = 0; i < tabs.count; ++i) {
@@ -487,8 +535,13 @@ ApplicationWindow {
         const scoped = Object.keys(project.prefixes).some(p => p === "/" || path === p || path.startsWith(p+"/") || directory && p.startsWith(path+"/"))
         if (directory) return scoped ? [{label:"Scan Infra from Here",run:() => scanFolder(path)}] : []
         const actions = [{label:"Open file",run:() => openFile(path)}]
-        if (scoped && path !== "autoschematic.ron" && (!kinds[path] || kinds[path] === "Resource"))
+        if (scoped && path !== "autoschematic.ron" && (!kinds[path] || kinds[path] === "Resource")) {
             actions.push({label:"Rescan Infra",run:() => inspect({operation:"rescan",address:path})})
+            actions.push({label:"Review plan…",run:() => {
+                settings.showAgent = true
+                agentPane.reviewPaths([path])
+            }})
+        }
         return actions
     }
     function refresh() {
@@ -569,6 +622,32 @@ ApplicationWindow {
             const r = JSON.parse(reply)
             if (r.error) win.error(r.error)
             else if (r.data) win.openProject(r.data,win.creating)
+        }
+    }
+    Dialog {
+        id: scanDialog
+        property string folder: ""
+        title: "Import remote resources?"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(460, win.width - 64)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: standardButton(Dialog.Ok).text = "Import"
+        onAccepted: win.importFolder(folder, overwriteScan.checked)
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: "Scan " + (scanDialog.folder || "the entire project") + " and write definitions and outputs to the working tree."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+            CheckBox { id: overwriteScan; text: "Overwrite existing definitions" }
+            Label {
+                Layout.fillWidth: true
+                text: overwriteScan.checked ? "Local edits to matching resources will be replaced." : "Existing definitions will be skipped."
+                color: overwriteScan.checked ? Theme.warning : Theme.secondary
+                wrapMode: Text.Wrap
+            }
         }
     }
     Dialog {
@@ -720,6 +799,16 @@ ApplicationWindow {
                                 prefixes: win.project?.prefixes || ({}); catalogue: JSON.parse(Backend.catalogue())
                                 installations: win.installations; installing: !!win.installJob; configError: win.project?.configError || ""
                                 onChange: (action,prefix,name) => win.configure(action,prefix,name)
+                                onLoadContexts: prefix => {
+                                    const r = JSON.parse(Backend.kubeContexts(prefix))
+                                    connectors.showContexts(r.data,r.error || "")
+                                }
+                                onSetContext: (prefix,context) => {
+                                    const r = JSON.parse(Backend.setKubeContext(prefix,context))
+                                    if (r.error) { win.error(r.error); return }
+                                    win.applyConfig(r.data)
+                                    win.note = "Updated Kubernetes context"
+                                }
                                 onInstall: win.install(); onOpenConfig: win.openFile("autoschematic.ron")
                             }
                             Label { anchors.centerIn: parent; visible: !win.activeTab; text: "Select a file to inspect"; color: Theme.muted }
@@ -727,22 +816,14 @@ ApplicationWindow {
                     }
                     OutputPane { id: output; visible: win.outputVisible; SplitView.preferredHeight: 172; SplitView.minimumHeight: 78; onDismissed: win.outputVisible = false; onProblem: message => win.error(message) }
                 }
-                Rectangle {
-                    visible: settings.showAgent; color: Theme.sidebar
-                    SplitView.preferredWidth: win.width < 900 ? 156 : 232
-                    SplitView.minimumWidth: 132; SplitView.maximumWidth: Math.max(180,win.width * 0.4)
-                    ColumnLayout {
-                        anchors.fill: parent; spacing: 0
-                        RowLayout {
-                            Layout.fillWidth: true; Layout.preferredHeight: 38; Layout.leftMargin: 14; Layout.rightMargin: 6
-                            Glyph { shape: "agent"; ink: Theme.secondary }
-                            Label { Layout.fillWidth: true; text: "Agent"; color: Theme.ink; font.weight: Font.DemiBold }
-                            Tool { glyph: "close"; hint: "Hide agent sidebar"; onClicked: settings.showAgent = false }
-                        }
-                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
-                        Label { Layout.margins: 14; Layout.fillWidth: true; text: "No agent connected"; font.pixelSize: 12; color: Theme.muted; wrapMode: Text.Wrap }
-                        Item { Layout.fillHeight: true }
-                    }
+                AgentPane {
+                    id: agentPane
+                    visible: settings.showAgent
+                    SplitView.preferredWidth: win.width < 900 ? 270 : 350
+                    SplitView.minimumWidth: 250; SplitView.maximumWidth: Math.max(280,win.width * 0.48)
+                    onDismissed: settings.showAgent = false
+                    onShowOutput: win.showOutput()
+                    onAction: payload => win.agentAction(payload)
                 }
             }
         }

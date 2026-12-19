@@ -21,7 +21,7 @@ python3 scripts/fetch-runtime.py \
   --target x86_64-unknown-linux-gnu --with-neovim --output dist/runtime
 bash scripts/release-notices.sh dist/runtime dist/notices
 python3 scripts/package-release.py \
-  --platform linux-x86_64 --version 0.1.0 \
+  --platform linux-x86_64 --version 0.2.0 \
   --binary target/release/batik \
   --autoschematic dist/runtime/autoschematic \
   --lsp dist/runtime/autoschematic-lsp \

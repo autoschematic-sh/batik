@@ -1,6 +1,9 @@
 // One helper owns the connector cwd and process handles for an open repository.
 // Requests are numbered so old selections can never replace a newer editor tab.
-use crate::remote::{Request, Runtime};
+use crate::{
+    agent::tool::Tool,
+    remote::{Request, Runtime},
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,7 +11,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Command as Process, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -20,7 +23,21 @@ use std::{
 #[derive(Serialize, Deserialize)]
 struct Message {
     id: u64,
-    request: Option<Request>, // None cancels this id
+    command: Option<Command>, // None cancels this id
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Command {
+    Ide(Request),
+    Agent(Tool),
+    Review { plan: u64, approve: bool },
+}
+
+#[derive(Default)]
+pub struct Batch {
+    pub events: Vec<Value>,
+    pub output: String,
+    pub stopped: bool,
 }
 
 pub struct Client {
@@ -32,9 +49,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(root: &Path) -> Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut child = Process::new(std::env::current_exe()?)
             .arg("--connector-worker")
             .current_dir(root)
+            .env_remove("BATIK_COMPATIBLE_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -83,30 +103,27 @@ impl Client {
             next: 0,
         })
     }
-    pub fn request(&mut self, request: Request) -> Result<u64> {
+    pub fn request(&mut self, command: Command) -> Result<u64> {
         self.next += 1;
         self.send
             .send(Message {
                 id: self.next,
-                request: Some(request),
+                command: Some(command),
             })
             .context("Connector worker is closed")?;
         Ok(self.next)
     }
     pub fn cancel(&self, id: u64) {
-        let _ = self.send.send(Message { id, request: None });
+        let _ = self.send.send(Message { id, command: None });
     }
-    pub fn poll(&self) -> (String, bool) {
+    pub fn poll(&self) -> Batch {
         let events: Vec<_> = self.events.try_iter().collect();
         let output = std::mem::take(&mut *self.output.lock().unwrap());
         let stopped = events.iter().any(|v| v.get("stopped").is_some());
-        if events.is_empty() && output.is_empty() {
-            (String::new(), false)
-        } else {
-            (
-                json!({"events":events,"output":output}).to_string(),
-                stopped,
-            )
+        Batch {
+            events,
+            output,
+            stopped,
         }
     }
 }
@@ -115,15 +132,26 @@ async fn run(
     state: Arc<tokio::sync::Mutex<Runtime>>,
     monitor: crate::remote::Monitor,
     id: u64,
-    request: Request,
+    command: Command,
 ) -> u64 {
-    let result = if request.operation == "top" {
+    let result = if matches!(&command, Command::Ide(request) if request.operation == "top") {
         Ok(json!(monitor.sample().await))
     } else {
         let mut state = state.lock().await;
-        let long = matches!(request.operation.as_str(), "install" | "scan");
-        let future = state.execute(request);
-        if long {
+        let wait = !matches!(&command,
+            Command::Ide(request) if matches!(request.operation.as_str(), "install" | "scan"))
+            && !matches!(
+                &command,
+                Command::Review { .. } | Command::Agent(Tool::Install { .. } | Tool::Scan { .. })
+            );
+        let future = async {
+            match command {
+                Command::Ide(request) => state.execute(request).await,
+                Command::Agent(tool) => state.agent_call(id, tool).await,
+                Command::Review { plan, approve } => state.review_decision(plan, approve).await,
+            }
+        };
+        if !wait {
             future.await
         } else {
             tokio::time::timeout(Duration::from_secs(120), future)
@@ -149,9 +177,9 @@ async fn dispatch(mut input: tokio::sync::mpsc::UnboundedReceiver<Message>) {
     loop {
         tokio::select! {
             message = input.recv() => {
-                let Some(Message {id, request}) = message else {break};
-                if let Some(request) = request {
-                    handles.insert(id, jobs.spawn(run(state.clone(), monitor.clone(), id, request)));
+                let Some(Message {id, command}) = message else {break};
+                if let Some(command) = command {
+                    handles.insert(id, jobs.spawn(run(state.clone(), monitor.clone(), id, command)));
                 } else if let Some(handle) = handles.remove(&id) {
                     handle.abort();
                 }

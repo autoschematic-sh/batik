@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -14,6 +15,16 @@ ScrollView {
     readonly property var configured: prefixes[prefix] || []
     readonly property var available: catalogue.filter(id => !configured.includes(id))
     signal change(string action, string prefix, string connector)
+    signal loadContexts(string prefix)
+    signal setContext(string prefix,string context)
+    function showContexts(data,error) {
+        kubeDialog.values = data?.contexts || []
+        kubeDialog.original = data?.current || ""
+        kubeDialog.error = error
+        kubeDialog.sources = data?.sources || []
+        kubeDialog.forPrefix = prefix
+        kubeDialog.open()
+    }
     signal install()
     signal openConfig()
     clip: true
@@ -65,6 +76,11 @@ ScrollView {
                             }
                         }
                         Tool {
+                            text: "Context…"; visible: connector.modelData === "k8s"
+                            enabled: !manager.installing
+                            onClicked: manager.loadContexts(manager.prefix)
+                        }
+                        Tool {
                             text: "Remove"; hint: "Remove connector from this prefix"; framed: true
                             enabled: !manager.installing
                             onClicked: { removal.name = connector.modelData; removal.prefix = manager.prefix; removal.open() }
@@ -85,6 +101,27 @@ ScrollView {
                 Tool { text: "Add connector"; glyph: "plus"; framed: true; enabled: !manager.installing; onClicked: manager.change("addConnector",manager.prefix,packages.currentText) }
             }
             Tool { text: "Open published catalogue ↗"; onClicked: Qt.openUrlExternally("https://autoschematic.sh/catalogue/") }
+        }
+    }
+    Dialog {
+        id: kubeDialog
+        property var values: []
+        property var sources: []
+        property string original
+        property string error
+        property string forPrefix
+        parent: Overlay.overlay; anchors.centerIn: parent; modal: true
+        width: Math.min(410, parent ? parent.width - 20 : 390)
+        title: "Kubernetes context"; standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            selector.currentIndex = Math.max(0,values.indexOf(original) + 1)
+            standardButton(Dialog.Ok).enabled = !error
+        }
+        onAccepted: manager.setContext(forPrefix,values[selector.currentIndex-1] || "")
+        ColumnLayout {
+            width: parent.width
+            Label { Layout.fillWidth: true; text: kubeDialog.error || kubeDialog.sources.join("\n"); visible: !!text; textFormat: Text.PlainText; color: kubeDialog.error ? Theme.warning : Theme.secondary; wrapMode: Text.WrapAnywhere }
+            WorkbenchCombo { id: selector; Layout.fillWidth: true; visible: !kubeDialog.error; model: ["Use kubeconfig default",...kubeDialog.values]; Accessible.name: "Kubernetes context" }
         }
     }
     Dialog {

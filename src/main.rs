@@ -1,3 +1,4 @@
+mod agent;
 mod backend;
 mod builder;
 mod diff;
@@ -22,11 +23,18 @@ fn main() -> Result<()> {
     if first.as_deref() == Some("--connector-worker".as_ref()) {
         return worker::serve();
     }
-    if first.as_deref() == Some("--help".as_ref()) {
-        println!("Usage: batik [PROJECT_FOLDER]");
+    if first.as_deref() == Some("--version".as_ref()) {
+        println!("Batik {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    ensure!(args.next().is_none(), "Usage: batik [PROJECT_FOLDER]");
+    if first.as_deref() == Some("--help".as_ref()) {
+        println!("Usage: batik [PROJECT_FOLDER | --version | --help]");
+        return Ok(());
+    }
+    ensure!(
+        args.next().is_none(),
+        "Usage: batik [PROJECT_FOLDER | --version | --help]"
+    );
     let startup = first
         .map(std::path::PathBuf::from)
         .unwrap_or_default()

@@ -198,12 +198,26 @@ impl Editor {
         status
             .recv_timeout(Duration::from_millis(2200))?
             .context("Connecting to Neovim")?;
-        Ok(Self {
+        let editor = Self {
             session,
             requests,
             state_request: None,
             _endpoint: endpoint,
-        })
+        };
+        // --listen can accept RPCs while Neovim is still loading the --cmd script.
+        // Only retry the readiness probe, never a potentially mutating editor action.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !editor.call::<bool>(
+            "return tostring(vim.v.vim_did_enter == 1 and type(BatikEditor) == 'function')",
+            Json::Null,
+        )? {
+            ensure!(
+                Instant::now() < deadline,
+                "Neovim did not initialize the Batik viewer"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(editor)
     }
 
     fn request(&self, code: &'static str, args: Json) -> Result<Receiver<Result<String>>> {
