@@ -71,6 +71,18 @@ jobs:
           )
           chmod +x "$tools/linuxdeploy" "$tools/linuxdeploy-plugin-qt"
           echo "$tools" >> "$GITHUB_PATH"
+      - name: Install NASM for aws-lc-sys
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:Path += ";$env:ProgramFiles\NASM;${env:ProgramFiles(x86)}\NASM"
+          }
+          $nasm = Get-Command nasm.exe -ErrorAction Stop
+          $nasm.Source | Split-Path -Parent >> "$env:GITHUB_PATH"
+          & $nasm.Source -v
       - name: Locate Inno Setup
         if: runner.os == 'Windows'
         shell: pwsh
